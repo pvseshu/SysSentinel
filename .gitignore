@@ -1,0 +1,7 @@
+venv/
+logs/
+data/
+build/
+dist/
+__pycache__/
+*.pyc

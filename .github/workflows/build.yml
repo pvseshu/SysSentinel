@@ -1,0 +1,46 @@
+# Builds the Windows and Mac programs. Runs only when started by hand (Actions > Build > Run workflow) or for a version tag.
+name: Build
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - run: ./build.ps1
+        shell: powershell
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SysSentinel-windows
+          path: dist/SysSentinel.exe
+          if-no-files-found: error
+
+  mac:
+    strategy:
+      matrix:
+        include:
+          - { runner: macos-15, chip: apple }
+          - { runner: macos-15-intel, chip: intel }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - run: bash build_mac.sh
+      - run: venv/bin/python -m unittest tests.test_machines
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SysSentinel-mac-${{ matrix.chip }}
+          path: dist/*.dmg
+          if-no-files-found: error

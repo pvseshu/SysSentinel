@@ -229,6 +229,46 @@ def disk(p, rect):
     p.restore()
 
 
+def stick(p, rect):
+    """A USB drive."""
+    _stage(p, rect, 120, 60)
+    _block(p, QRectF(86, 17, 28, 26), 1.5, "#E8EEF6", "#7B8BA2", 200)   # the plug
+    p.setPen(NOPEN)
+    p.setBrush(QColor("#1A2638"))
+    for y in (22, 33):
+        p.drawRect(QRectF(101, y, 7, 5))
+    body = QRectF(6, 9, 82, 42)
+    _shadow(p, body, 9)
+    _block(p, body, 9, "#3C4D68", "#131C2B", 130)
+    p.setPen(NOPEN)
+    p.setBrush(T.vgrad(QRectF(10, 11, 74, 15), (0, QColor(255, 255, 255, 80)), (1, QColor(255, 255, 255, 4))))
+    p.drawRoundedRect(QRectF(10, 11, 74, 15), 6, 6)
+    p.setBrush(T.liquid(QRectF(18, 37, 40, 4), QColor("#1CC4FF")))
+    p.drawRoundedRect(QRectF(18, 37, 40, 4), 2, 2)
+    p.restore()
+
+
+def cloud(p, rect):
+    """A drive whose files are kept somewhere else."""
+    _stage(p, rect, 120, 74)
+    shape = QPainterPath()
+    shape.setFillRule(Qt.FillRule.WindingFill)
+    shape.addRoundedRect(QRectF(12, 36, 96, 30), 15, 15)
+    shape.addEllipse(QPointF(44, 36), 20, 20)
+    shape.addEllipse(QPointF(72, 30), 25, 25)
+    shape = shape.simplified()
+    area = QRectF(12, 4, 96, 62)
+    p.setPen(QPen(QColor(0, 0, 0, 60), 4))
+    p.drawPath(shape)
+    p.setPen(QPen(QColor(255, 255, 255, 170), 1.2))
+    p.setBrush(QBrush(T.vgrad(area, (0, QColor("#E9F7FF")), (0.4, QColor("#6CC8FF")), (0.8, QColor("#1C7DF0")), (1, QColor("#0B4FC4")))))
+    p.drawPath(shape)
+    p.setPen(NOPEN)
+    p.setBrush(T.vgrad(QRectF(52, 8, 40, 20), (0, QColor(255, 255, 255, 170)), (1, QColor(255, 255, 255, 10))))
+    p.drawEllipse(QRectF(54, 9, 36, 19))
+    p.restore()
+
+
 def globe(p, rect):
     """The network: a glass globe."""
     _stage(p, rect, 100, 100)

@@ -3,8 +3,12 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import sqlite3
 import sys
 from pathlib import Path
+
+from .host import MAC
 
 DEFAULTS = {
     "heavy_mem_gb": 1.0,            # the "Heavy only" filter
@@ -24,18 +28,52 @@ DEFAULTS = {
     "online": True,                 # ping and public address on the System screen
     "desktop_panel": False,
     "panel_on_top": False,
+    "panel_small": False,           # only the main readings
     "panel_pos": "",                # "x,y" after it was moved
+    "asked_start": False,           # the question about starting with the computer was shown
 }
 
 
+_base = None
+
+
+def _move_in(old, new):
+    """Versions before 1.0 kept everything next to the program. Copy it once; the old files stay where they are."""
+    if (new / "data").exists() or not (old / "data" / "settings.json").exists():
+        return
+    (new / "data").mkdir(parents=True)
+    try:
+        if (old / "data" / "history.sqlite").exists():
+            source, target = sqlite3.connect(old / "data" / "history.sqlite"), sqlite3.connect(new / "data" / "history.sqlite")
+            source.backup(target)
+            source.close()
+            target.close()
+    except sqlite3.Error:
+        pass
+    if (old / "logs").exists():
+        shutil.copytree(old / "logs", new / "logs", dirs_exist_ok=True)
+    shutil.copy2(old / "data" / "settings.json", new / "data" / "settings.json")
+
+
 def base_dir() -> Path:
-    """Next to the .exe when packaged, the project folder otherwise; a user folder if that is read-only."""
-    here = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent.parent
-    if os.access(here, os.W_OK) and "program files" not in str(here).lower():
-        return here
-    alt = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "SysSentinel"
-    alt.mkdir(parents=True, exist_ok=True)
-    return alt
+    """The usual folder of this user for the program, the project folder when running from source.
+    SYSSENTINEL_DATA names another one, which the checks use."""
+    global _base
+    if _base is None:
+        if os.environ.get("SYSSENTINEL_DATA"):
+            _base = Path(os.environ["SYSSENTINEL_DATA"])
+        elif not getattr(sys, "frozen", False):
+            _base = Path(__file__).resolve().parent.parent
+        elif MAC:
+            _base = Path.home() / "Library" / "Application Support" / "SysSentinel"
+        else:
+            _base = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "SysSentinel"
+            try:
+                _move_in(Path(sys.executable).parent, _base)
+            except OSError:
+                pass
+        _base.mkdir(parents=True, exist_ok=True)
+    return _base
 
 
 def folder(name) -> Path:

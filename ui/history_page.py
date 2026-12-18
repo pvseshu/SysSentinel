@@ -92,7 +92,7 @@ class TimeChart(QWidget):
             if plot.left() + 10 < x < plot.right() - 16:
                 T.text(p, QRectF(x - 40, plot.bottom() + 6, 80, 18), label, f, T.INK2, AL.AlignCenter, elide=False)
         if not any(len(pts) > 1 for _, _, pts in self.series):
-            T.text(p, plot, "Collecting. The line appears after a few samples.", T.ui(13), T.INK2, AL.AlignCenter)
+            T.text(p, plot, "Collecting data. The chart appears after a few readings.", T.ui(13), T.INK2, AL.AlignCenter)
             return
         p.save()
         p.setClipRect(plot.adjusted(-2, -4, 2, 2))
@@ -233,7 +233,7 @@ class HistoryPage(QWidget):
         body.addWidget(self.top, 1)
         body.addWidget(self.legend)
         low = GlassCard()
-        low.setLayout(column(row(Label("Five heaviest", T.title(15)), None, self.measure), body, spacing=10, margins=(22, 18, 24, 16)))
+        low.setLayout(column(row(Label("Top five", T.title(15)), None, self.measure), body, spacing=10, margins=(22, 18, 24, 16)))
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(4)
@@ -259,14 +259,14 @@ class HistoryPage(QWidget):
         self.range.setVisible(self.archive is not None)
         if hours > 1 and self.archive:      # saved data
             totals, top = self.archive.load(hours, metric)
-            self.hint.setText("Minute averages, saved on this computer for 7 days")
+            self.hint.setText("One-minute averages, kept on this computer for 7 days")
         else:
             hours = 1.0
             totals, top = list(self.history.totals), self.history.top(metric)
             if totals:          # start zoomed in, and widen until a full hour is there
                 hours = min(1.0, max(2 / 60, (time.time() - totals[0][0]) / 3600 * 1.02))
-            self.hint.setText("Kept in memory since the app started" if self.archive is None
-                              else "Live samples since the app started")
+            self.hint.setText("Since the app started" if self.archive is None
+                              else "Live readings since the app started")
         self.cpu.feed([("CPU", T.ICE, [(t, c) for t, c, _ in totals])], hours)
         self.mem.feed([("Memory", T.ICE, [(t, m) for t, _, m in totals])], hours)
         self.top.unit = "%" if metric == "cpu" else "B"

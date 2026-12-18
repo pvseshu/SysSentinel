@@ -127,15 +127,17 @@ class Alerts:
         self._since, self._sent = {}, {}
         self.current = set()            # (key, title) of everything over a limit right now
 
-    def check(self, now, mem_pct, items):
-        """[(key, title, text, what the voice says)] to announce now. Each one repeats at most every 15 minutes."""
+    def check(self, now, mem_pct, items, level=None):
+        """[(key, title, text, what the voice says)] to announce now. Each one repeats at most every 15 minutes.
+
+        level: what the system itself says about its memory. At 0 it is fine, however full it is."""
         s = self.s
         if not s["alerts"]:
             self._since.clear()
             self.current = set()
             return []
         over = {}
-        if mem_pct > s["alert_total_mem"]:
+        if mem_pct > s["alert_total_mem"] and level != 0:
             over["total"] = ("Memory is almost full", f"{mem_pct:.0f}% of RAM is in use.", voice.total(mem_pct, items))
         for i in items:
             if i.mem > s["alert_item_mem_gb"] * GB:
@@ -144,7 +146,7 @@ class Alerts:
                                         voice.memory(i, s["alert_item_mem_gb"]))
             if i.cpu > s["alert_item_cpu"]:
                 over[i.key + "|cpu"] = (f"{i.name} is using a lot of CPU",
-                                        f"{i.cpu:.0f}% of the machine, above your {s['alert_item_cpu']:g}% limit.",
+                                        f"{i.cpu:.0f}% of the processor, above your {s['alert_item_cpu']:g}% limit.",
                                         voice.processor(i, s["alert_item_cpu"]))
         for i in items:
             for m in i.children or [i]:

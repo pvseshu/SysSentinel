@@ -47,6 +47,10 @@ class Protection(unittest.TestCase):
         self.assertFalse(ok)
         kill.assert_not_called()
 
+    def test_stopping_docker_itself_needs_a_tick(self):
+        self.assertIn("containers", actions.data_service(win("com.docker.backend.exe")))
+        self.assertEqual(actions.data_service(win("notepad.exe")), "")
+
     def test_stop_skips_protected_members_of_a_group(self):
         with mock.patch("psutil.Process.terminate") as kill:
             ok, _ = actions.stop_windows(win("csrss.exe", 4))
@@ -233,15 +237,46 @@ Cached:          150 kB
 
     def test_stopped_ubuntu_is_never_started(self):
         listing = "  NAME  STATE  VERSION\n* Ubuntu  Stopped  2\n"
-        with mock.patch.object(wsl, "run", return_value=listing) as run:
+        with mock.patch.object(wsl, "names", return_value=["Ubuntu"]), mock.patch.object(wsl, "run", return_value=listing) as run:
             snap = wsl.WslSampler().sample()
         self.assertEqual(run.call_count, 1)                                         # only `wsl -l -v`
         self.assertFalse(snap.running)
         self.assertIn("not running", snap.message)
 
     def test_no_wsl(self):
-        with mock.patch.object(wsl, "run", side_effect=CommandError("wsl.exe is not installed")):
+        with mock.patch.object(wsl, "names", return_value=["Ubuntu"]), mock.patch.object(wsl, "run", side_effect=CommandError("broken")):
             self.assertIn("not available", wsl.WslSampler().sample().message)
+        with mock.patch.object(wsl, "names", return_value=["docker-desktop"]), mock.patch.object(wsl, "run") as run:
+            self.assertFalse(wsl.WslSampler().sample().installed)
+        run.assert_not_called()                                                     # it would offer to install WSL
+
+    def test_every_linux_is_read_and_engines_are_not(self):
+        asked = []
+
+        def run(args, **_):
+            if args[1] == "-l":
+                return "  NAME STATE VERSION\n* Ubuntu-24.04 Running 2\n  Debian Running 2\n  kali-linux Stopped 2\n  docker-desktop Running 2\n"
+            asked.append(args[2])
+            return self.TEXT.format(ticks=100, wr=0)
+        with mock.patch.object(wsl, "names", return_value=["Ubuntu-24.04", "Debian", "kali-linux", "docker-desktop"]), \
+                mock.patch.object(wsl, "run", side_effect=run):
+            s = wsl.WslSampler().sample()
+        self.assertEqual(asked, ["Ubuntu-24.04", "Debian"])
+        self.assertEqual({i.extra["distro"] for i in s.items}, {"Ubuntu-24.04", "Debian"})
+        self.assertEqual(len({i.key for i in s.items}), 4)                          # the same PID in two systems stays two rows
+
+    def test_windows_in_another_language(self):
+        def run(args, **_):
+            return "Debian\n" if "--running" in args else "  NAME STATE VERSION\n* Ubuntu Beendet 2\n  Debian Wird ausgeführt 2\n"
+        with mock.patch.object(wsl, "run", side_effect=run):
+            states = wsl.WslSampler()._states(wsl.WslSnapshot())
+        self.assertEqual([r[:2] for r in states], [("Ubuntu", "Stopped"), ("Debian", "Running")])
+
+    def test_actions_go_to_the_right_linux(self):
+        i = Item("u", "wsl", "java", pid=77, extra={"distro": "Debian", "start": 5, "comm": "java"})
+        with mock.patch.object(actions, "run", return_value="STOPPED") as run:
+            self.assertTrue(actions.stop_wsl(i)[0])
+        self.assertEqual(run.call_args[0][0][:3], ["wsl.exe", "-d", "Debian"])
 
 
 class Docker(unittest.TestCase):
@@ -297,12 +332,12 @@ class HistoryAndAlerts(unittest.TestCase):
         big = win("click_house-server.exe", 1, mem=int(5.5 * GB), cpu=70)
         big.kind, big.name = "docker", "clickhouse-server"
         said = [a[3] for a in history.Alerts(s).check(1e6, 93.4, [big])]
-        self.assertIn("Memory is almost full. 93 percent is in use. The biggest user is click house server in Docker, with 5.5 gigabytes.", said[0])
+        self.assertIn("Memory is almost full. 93 percent is in use. The largest user is click house server in Docker, with 5.5 gigabytes.", said[0])
         self.assertIn("your limit is 4.", said[1])
         self.assertIn("70 percent of the processor", said[2])
         joined = voice.join(said)
         self.assertEqual(joined.count("Attention."), 1)
-        self.assertTrue(joined.endswith("And 1 more. Look at Sys Sentinel."))
+        self.assertTrue(joined.endswith("And 1 more. Open Sys Sentinel for details."))
         self.assertEqual(voice.again(said[0]), "Reminder. Memory is almost full. 93 percent is in use.")
         self.assertEqual(voice.name("my_app.exe $(calc); <b>"), "my app calc b")
 

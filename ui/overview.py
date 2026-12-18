@@ -1,12 +1,24 @@
-"""Overview: where memory goes, with vmmemWSL opened up."""
+"""Overview: where memory goes, with the virtual machine of WSL and Docker opened up."""
 from __future__ import annotations
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QLinearGradient, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QHBoxLayout, QToolTip, QVBoxLayout, QWidget
 
+from monitor import native
+from monitor.host import MAC, NAME, SYSTEM, TASKS, VM_LABEL
 from . import theme as T
 from .widgets import AA, AL, Animated, GlassCard, Label, Segmented, column, paint_orb, row
+
+
+def together(wins, wsl, docker, vms):
+    """Everything that can be heavy, each thing once: a virtual machine also is a process of this computer."""
+    wins = [g for g in wins if not g.key.startswith(("g:vmmem", "g:memory compression"))]
+    if MAC and docker and docker.running:
+        wins = [g for g in wins if g.extra.get("exe", "").lower() not in native.VMS]      # the one that holds the containers
+    if vms and vms.pids:
+        wins = [g for g in wins if not all(p.pid in vms.pids for p in g.children or g.extra.get("procs") or [g])]
+    return wins + [i for s in (wsl, docker, vms) if s for i in s.items]
 
 
 class Segment:
@@ -21,7 +33,7 @@ def inside_wsl(wsl, docker, vmmem):
     """Segments of the lower tube: big items by name, the rest folded per source."""
     segs = []
     whole = max(vmmem, (wsl.mem_ubuntu if wsl else 0) + (docker.mem if docker else 0), 1)
-    for snap, kind, rest, page in ((wsl, "wsl", "Other Ubuntu", "wsl"), (docker, "docker", "Other containers", "docker")):
+    for snap, kind, rest, page in ((wsl, "wsl", f"Other {T.KIND_NAME['wsl']}", "wsl"), (docker, "docker", "Other containers", "docker")):
         items = [i for i in (snap.items if snap else []) if i.mem > 0]
         big = [i for i in items if i.mem / whole >= 0.055][:4]
         base = T.KIND_COLOR[kind]
@@ -37,13 +49,27 @@ def inside_wsl(wsl, docker, vmmem):
                                 f"{rest}: {T.fmt_bytes(small)} in {count} more", page))
     known = sum(s.value for s in segs)
     if vmmem - known > 0.01 * whole:
-        segs.append(Segment("kernel", "Linux itself", vmmem - known, T.SYSTEM,
+        segs.append(Segment("kernel", "Linux system", vmmem - known, T.SYSTEM,
                             f"Linux kernel, Docker engine and file cache: {T.fmt_bytes(vmmem - known)}"))
     return segs
 
 
+def inside_apps(apps):
+    """Segments of the lower tube on a computer without WSL and Docker: the largest apps by name."""
+    apps = sorted((a for a in apps if a.mem > 0), key=lambda a: -a.mem)
+    whole = sum(a.mem for a in apps) or 1
+    big = [a for a in apps if a.mem / whole >= 0.035][:7]
+    segs = [Segment(a.key, a.name, a.mem, T.WIN if n % 2 == 0 else T.mix(T.WIN, QColor("black"), 0.26),
+                    f"{a.name}: {T.fmt_bytes(a.mem)}", "win", a.key) for n, a in enumerate(big)]
+    rest = whole - sum(a.mem for a in big)
+    if len(apps) > len(big):
+        segs.append(Segment("apps-rest", "Other apps", rest, T.mix(T.WIN, T.SURFACE, 0.55),
+                            f"Other apps: {T.fmt_bytes(rest)} in {len(apps) - len(big)} more", "win"))
+    return segs
+
+
 class MemoryLens(Animated):
-    """Two glass tubes. The upper one is all the RAM; the WSL slice opens into the lower one."""
+    """Two glass tubes. The upper one is all the RAM; the WSL slice, or else the apps, open into the lower one."""
 
     open_item = Signal(str, str)        # page, item key
 
@@ -54,29 +80,35 @@ class MemoryLens(Animated):
         self.top, self.low = [], []
         self.total = 1
         self.vmmem = 0
-        self.note = ""
+        self.opened = "vmmem"           # the slice of the upper tube that the lower one shows
         self._hover = None
         self.setMouseTracking(True)
         self.setMinimumHeight(268)
 
-    def feed(self, snap, wsl, docker):
+    def feed(self, snap, wsl, docker, apps=()):
         self.total, self.vmmem = snap.mem_total, snap.vmmem
         ub, dk = (wsl.mem_ubuntu if wsl else 0), (docker.mem if docker else 0)
-        system = max(0, snap.mem_used - snap.apps_mem - snap.vmmem)
-        tops = [Segment("apps", "Windows apps", snap.apps_mem, T.WIN,
-                        f"Windows apps: {T.fmt_bytes(snap.apps_mem)} in {snap.procs} processes", "win")]
+        squeezed = snap.compressed if MAC else 0        # on Windows it belongs to the system
+        system = max(0, snap.mem_used - snap.apps_mem - snap.vmmem - snap.vms_mem - squeezed)
+        tops = [Segment("apps", f"{NAME} apps", snap.apps_mem, T.WIN,
+                        f"{NAME} apps: {T.fmt_bytes(snap.apps_mem)} in {snap.procs} processes", "win")]
         if snap.vmmem > 64 * T.MB:
-            tops.append(Segment("vmmem", "vmmemWSL", snap.vmmem, T.WSL if ub >= dk else T.DOCKER,
-                                f"vmmemWSL: {T.fmt_bytes(snap.vmmem)}. Opened up below.", "wsl"))
-        tops.append(Segment("system", "Windows system", system, T.SYSTEM,
-                            f"Windows system: {T.fmt_bytes(system)}. Kernel, drivers, shared memory and "
-                            f"{T.fmt_bytes(snap.compressed)} of compressed memory."))
+            tops.append(Segment("vmmem", VM_LABEL, snap.vmmem, T.WSL if ub >= dk else T.DOCKER,
+                                f"{VM_LABEL}: {T.fmt_bytes(snap.vmmem)}. Details below.", "wsl" if ub >= dk and ub else "docker"))
+        if snap.vms_mem > 64 * T.MB:
+            tops.append(Segment("vms", "Other machines", snap.vms_mem, T.VM,
+                                f"Hyper-V, Windows Sandbox and emulators: {T.fmt_bytes(snap.vms_mem)}", "vm"))
+        if squeezed:
+            tops.append(Segment("squeezed", "Compressed", squeezed, T.mix(T.WIN, T.SYSTEM, 0.6),
+                                f"Compressed: {T.fmt_bytes(squeezed)}. macOS squeezes what apps do not need right now, so more fits."))
+        extra = f" and {T.fmt_bytes(snap.compressed)} of compressed memory" if snap.compressed and not MAC else ""
+        tops.append(Segment("system", f"{SYSTEM} system" if not MAC else "macOS", system, T.SYSTEM,
+                            f"{SYSTEM} itself: {T.fmt_bytes(system)}. Kernel, drivers, shared memory{extra}."))
         tops.append(Segment("free", "Available", snap.mem_free, T.FREE, f"Available: {T.fmt_bytes(snap.mem_free)}"))
         self.top = tops
-        self.low = inside_wsl(wsl, docker, snap.vmmem) if snap.vmmem > 64 * T.MB else []
+        self.opened = "vmmem" if snap.vmmem > 64 * T.MB else "apps"
+        self.low = inside_wsl(wsl, docker, snap.vmmem) if self.opened == "vmmem" else inside_apps(apps)
         self.share = ub / max(1, ub + dk)
-        if not self.low:
-            self.note = "WSL is not running, so there is nothing to open up here."
         self.setAccessibleName("Memory: " + ", ".join(f"{s.name} {T.fmt_bytes(s.value)}" for s in self.top + self.low))
         low_total = sum(s.value for s in self.low) or 1
         self.glide([s.value / self.total for s in self.top] + [s.value / low_total for s in self.low], 0.002)
@@ -132,7 +164,7 @@ class MemoryLens(Animated):
         top, low = self._tubes()
         spans = self._spans()
         tops, lows = spans[:len(self.top)], spans[len(self.top):]
-        slit = next((r for s, r in tops if s.key == "vmmem"), None)
+        slit = next((r for s, r in tops if s.key == self.opened), None)
         if lows and slit:
             self._light(p, slit, low)
         self._tube(p, top, tops)
@@ -140,11 +172,9 @@ class MemoryLens(Animated):
         if lows:
             self._tube(p, low, lows)
             self._labels(p, lows, low.bottom() + 11, up=False)
-        else:
-            T.text(p, QRectF(low.left(), low.top(), low.width(), low.height()), self.note, T.ui(13), T.INK2, AL.AlignCenter)
 
     def _light(self, p, slit, low):
-        """Light falling from the WSL slice onto the lower tube."""
+        """Light falling from the opened slice onto the lower tube."""
         y0, y1 = slit.bottom(), low.top()
         path = QPainterPath(QPointF(slit.left(), y0))
         mid = (y0 + y1) / 2
@@ -161,10 +191,11 @@ class MemoryLens(Animated):
         split = low.left() + low.width() * self.share
         g = QLinearGradient(QPointF(low.left(), 0), QPointF(low.right(), 0))
         edge = max(0.02, min(0.98, (split - low.left()) / low.width()))
-        g.setColorAt(0, T.alpha(T.WSL, 92))
-        g.setColorAt(max(0, edge - 0.16), T.alpha(T.WSL, 74))
-        g.setColorAt(min(1, edge + 0.16), T.alpha(T.DOCKER, 74))
-        g.setColorAt(1, T.alpha(T.DOCKER, 92))
+        first, second = (T.WIN, T.WIN) if self.opened == "apps" else (T.WSL if self.share else T.DOCKER, T.DOCKER)
+        g.setColorAt(0, T.alpha(first, 92))
+        g.setColorAt(max(0, edge - 0.16), T.alpha(first, 74))
+        g.setColorAt(min(1, edge + 0.16), T.alpha(second, 74))
+        g.setColorAt(1, T.alpha(second, 92))
         p.fillPath(path, g)
         p.setPen(QPen(QColor(255, 255, 255, 44), 1))
         p.setBrush(Qt.BrushStyle.NoBrush)
@@ -335,8 +366,8 @@ class CoreWells(Animated):
             T.block(p, r.adjusted(0.5, 0.5, -0.5, -0.5), 7)
 
 
-FLAG_TITLE = {"duplicate": "Same port twice", "leftover": "Maybe forgotten", "growing": "Memory keeps growing",
-              "busy": "Stuck busy", "unhealthy": "Unhealthy"}
+FLAG_TITLE = {"duplicate": "Port conflict", "leftover": "Possibly left over", "growing": "Growing memory use",
+              "busy": "Constantly busy", "unhealthy": "Unhealthy"}
 FLAG_ICON = {"duplicate": T.Icon.COPY, "leftover": T.Icon.CLOCK, "growing": T.Icon.GROWTH, "busy": T.Icon.BUSY,
              "unhealthy": T.Icon.WARNING}
 
@@ -405,7 +436,7 @@ class AttentionList(QWidget):
             mid = self.rect().center()
             T.text(p, QRectF(0, mid.y() - 44, self.width(), 34), T.Icon.CHECK, T.icon_font(24), T.GOOD, AL.AlignCenter, elide=False)
             T.text(p, QRectF(0, mid.y() - 6, self.width(), 20), "Nothing needs attention", T.ui(13, 600), T.INK, AL.AlignCenter)
-            T.text(p, QRectF(0, mid.y() + 14, self.width(), 20), "Nothing stuck, forgotten or growing.", T.ui(12), T.INK2,
+            T.text(p, QRectF(0, mid.y() + 14, self.width(), 20), "No stuck, left-over or growing processes.", T.ui(12), T.INK2,
                    AL.AlignCenter)
             return
         vis = self._visible()
@@ -427,7 +458,7 @@ class AttentionList(QWidget):
             T.text(p, box, "Stop", T.ui(12, 600), T.INK, AL.AlignCenter, elide=False)
         more = len(self.rows) - len(vis)
         if more:
-            T.text(p, QRectF(38, len(vis) * self.ROW, self.width() - 46, 18), f"and {more} more, flagged in the tables",
+            T.text(p, QRectF(38, len(vis) * self.ROW, self.width() - 46, 18), f"and {more} more, marked in the tables",
                    T.ui(12), T.INK3)
 
 
@@ -438,7 +469,7 @@ class OverviewPage(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._win = self._wsl = self._docker = None
+        self._win = self._wsl = self._docker = self._vms = None
         self.head = Label("Reading memory…", T.title(20, 600))
         self.sub = Label("", T.ui(13), T.INK2)
         self.lens = MemoryLens()
@@ -448,7 +479,7 @@ class OverviewPage(QWidget):
         self.measure = Segmented([("mem", "Memory"), ("cpu", "CPU")])
         self.rank = RankList()
         left = GlassCard()
-        left.setLayout(column(row(Label("Heaviest right now", T.title(15)), None, self.measure), self.rank, spacing=10,
+        left.setLayout(column(row(Label("Highest usage right now", T.title(15)), None, self.measure), self.rank, spacing=10,
                               margins=(22, 18, 22, 16)))
         self.cores = CoreWells()
         self.cores_head = Label("Processor", T.title(15))
@@ -476,8 +507,7 @@ class OverviewPage(QWidget):
         self.measure.changed.connect(lambda _: self.refresh())
 
     def all_items(self):
-        wins = [g for g in (self._win.groups if self._win else []) if not g.key.startswith(("g:vmmem", "g:memory compression"))]
-        return wins + (self._wsl.items if self._wsl else []) + (self._docker.items if self._docker else [])
+        return together(self._win.groups if self._win else [], self._wsl, self._docker, self._vms)
 
     def set_windows(self, snap):
         self._win = snap
@@ -489,6 +519,9 @@ class OverviewPage(QWidget):
     def set_docker(self, snap):
         self._docker = snap
 
+    def set_vms(self, snap):
+        self._vms = snap
+
     def refresh(self):
         s = self._win
         if not s or not self.isVisible():
@@ -497,11 +530,15 @@ class OverviewPage(QWidget):
         ub = self._wsl.mem_ubuntu if self._wsl else 0
         dk = self._docker.mem if self._docker else 0
         if s.vmmem > 64 * T.MB and (ub or dk):
-            self.sub.setText(f"Task Manager shows WSL as one line, vmmemWSL, at {T.fmt_bytes(s.vmmem)}. "
-                             f"Inside it: Ubuntu {T.fmt_bytes(ub)} and Docker {T.fmt_bytes(dk)}.")
+            parts = [f"{n} {T.fmt_bytes(v)}" for n, v in ((T.KIND_NAME["wsl"], ub), ("Docker", dk)) if v]
+            what = "the machine behind Docker as one line" if MAC else "WSL as one line, vmmemWSL,"
+            self.sub.setText(f"{TASKS} shows {what} at {T.fmt_bytes(s.vmmem)}. Inside it: {' and '.join(parts)}.")
+        elif MAC and s.asked > s.mem_used:
+            self.sub.setText(f"Apps hold {T.fmt_bytes(s.asked)} in total. macOS compresses what they do not need right now or moves it to the "
+                             "disk, so more fits.")
         else:
             self.sub.setText("")
-        self.lens.feed(s, self._wsl, self._docker)
+        self.lens.feed(s, self._wsl, self._docker, [i for i in self.all_items() if i.kind == "win"])
         self.rank.feed(self.all_items(), self.measure.value)
         self.cores.feed(s.cores)
         self.cores_sub.setText(f"{len(s.cores)} threads, busiest {max(s.cores):.0f}%")

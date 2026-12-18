@@ -7,27 +7,33 @@ import os
 import sys
 import threading
 import time
+import traceback
 from pathlib import Path
 
+import psutil
 from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, QRunnable, QSize, Qt, QThread, QThreadPool, QTimer, Signal
 from PySide6.QtGui import (QAction, QBrush, QColor, QIcon, QKeySequence, QLinearGradient, QPainter, QPen, QPixmap, QRadialGradient,
                            QShortcut)
 from PySide6.QtWidgets import (QAbstractButton, QApplication, QHBoxLayout, QMainWindow, QMenu, QStackedWidget, QSystemTrayIcon,
                                QVBoxLayout, QWidget)
 
-from monitor import actions, native, single, voice
+from monitor import about, actions, errors, native, single, startup, voice, wsl
 from monitor.config import Settings, folder
 from monitor.docker import DockerSampler
 from monitor.history import Alerts, Archive, History
+from monitor.host import MAC, NAME, TASKS
+from monitor.shell import find
 from monitor.system import SystemSampler
+from monitor.vms import VmSampler
 from monitor.windows import Sampler
-from monitor.wsl import DISTRO, WslSampler
+from monitor.wsl import WslSampler
 from . import theme as T
-from .dialogs import ConfirmDialog, SettingsDialog
+from .dialogs import AboutDialog, ConfirmDialog, SettingsDialog, StartDialog
 from .history_page import HistoryPage
-from .overview import OverviewPage
+from .overview import OverviewPage, together
 from .pages import DetailDialog, ProcessPage, set_chips
 from .robot import RobotFace
+from .space_page import SpacePage
 from .speaker import Speaker
 from .system_page import DesktopPanel, Live, SystemPage
 from .widgets import AA, AL, FlowTile, GaugeTile, GlassButton, Toast, column, row
@@ -54,6 +60,7 @@ class Poller(QThread):
                 try:
                     self.ready.emit(sampler.sample())
                 except Exception as e:                  # one bad reading must not end the thread
+                    errors.note(traceback.format_exc())
                     self.failed.emit(f"{type(e).__name__}: {e}")
             self._wake.wait(None if self.idle else max(0.2, self.interval - (time.perf_counter() - t)))
         if hasattr(sampler, "close"):
@@ -90,8 +97,12 @@ class NavButton(QAbstractButton):
         self.setAutoExclusive(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self.setFixedHeight(46)
+        self.setMinimumHeight(38)               # a small window with the robot needs the room
+        self.setMaximumHeight(46)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover)
+
+    def sizeHint(self):
+        return QSize(170, 46)
 
     def set_value(self, v):
         if v != self.value:
@@ -175,8 +186,25 @@ def asset(name):
     return str(base / "assets" / name)
 
 
+def lamp_icon(icon, color):
+    out = QIcon()
+    for size in (16, 20, 24, 32, 48):
+        pm = icon.pixmap(QSize(size, size), 1.0)
+        p = QPainter(pm)
+        p.setRenderHint(AA)
+        p.setPen(QPen(QColor("#02103A"), max(1, size / 16)))
+        p.setBrush(QColor(color))
+        d = size * 0.5
+        p.drawEllipse(QRectF(size - d - 0.5, size - d - 0.5, d, d))
+        p.end()
+        out.addPixmap(pm)
+    return out
+
+
 def dark_title_bar(win):
     """Let the native title bar melt into the window (Windows 11; older versions ignore it)."""
+    if MAC:
+        return                          # it follows the dark look of the app by itself
     try:
         hwnd, dwm = int(win.winId()), ctypes.windll.dwmapi
         for attr, value in ((20, 1), (35, 0x00381202), (36, 0x00FFF6F0), (34, 0x00803A12)):     # dark, caption, text, border
@@ -186,17 +214,17 @@ def dark_title_bar(win):
 
 
 class MainWindow(QMainWindow):
-    PAGES = (("over", T.Icon.OVERVIEW, "Overview", T.CALM), ("win", T.Icon.WINDOWS, "Windows", T.WIN),
-             ("wsl", T.Icon.TERMINAL, "Ubuntu", T.WSL), ("docker", T.Icon.DOCKER, "Docker", T.DOCKER),
-             ("history", T.Icon.HISTORY, "History", T.CALM), ("system", T.Icon.SYSTEM, "System", T.CALM))
+    PAGES = (("over", T.Icon.OVERVIEW, "Overview", T.CALM), ("win", T.Icon.WINDOWS, NAME, T.WIN),
+             ("wsl", T.Icon.TERMINAL, "Linux", T.WSL), ("docker", T.Icon.DOCKER, "Docker", T.DOCKER), ("vm", T.Icon.MACHINE, "Virtual", T.VM),
+             ("system", T.Icon.SYSTEM, "System", T.CALM), ("space", T.Icon.SPACE, "Disk space", T.CALM), ("history", T.Icon.HISTORY, "History", T.CALM))
 
     def __init__(self, settings=None, start=True):
         super().__init__()
         self.settings = settings or Settings()
         self.history, self.alerts, self.archive = History(), Alerts(self.settings), None
-        self.win = self.wsl = self.docker = None
+        self.win = self.wsl = self.docker = self.vms = None
         self.admin = native.is_admin()
-        self.paused = self._quitting = False
+        self.paused = self.leaving = self._shut = False
         self._busy = set()
         self.live, self.panel, self.sys_poller, self.detail = Live(), None, None, None
         self.pool = QThreadPool(self)
@@ -223,11 +251,15 @@ class MainWindow(QMainWindow):
             self._poll(Sampler, 2.0, self.on_windows)
             self._poll(WslSampler, 5.0, self.on_wsl)
             self._poll(DockerSampler, 5.0, self.on_docker)
+            self.vm_sampler = VmSampler()
+            self._poll(lambda: self.vm_sampler, 5.0, self.on_vms)
         if self.settings["desktop_panel"]:
             self.set_panel(True)
 
     def _collect(self):
         self._cleanings += 1
+        if self._cleanings % 60 == 0:
+            errors.trim()
         gc.collect(2 if self._cleanings % 6 == 0 else 0)        # everything once a minute, new objects in between
 
     def _poll(self, make, every, slot):
@@ -250,16 +282,20 @@ class MainWindow(QMainWindow):
         side.addWidget(Brand(QPixmap(asset("icon.png"))))
         side.addSpacing(10)
         self.pages = {"over": OverviewPage(), "win": ProcessPage("win", self.settings), "wsl": ProcessPage("wsl", self.settings),
-                      "docker": ProcessPage("docker", self.settings), "history": HistoryPage(self.history),
+                      "docker": ProcessPage("docker", self.settings), "vm": ProcessPage("vm", self.settings),
+                      "space": SpacePage(), "history": HistoryPage(self.history),
                       "system": SystemPage(self.live)}
-        for n, (key, icon, name, color) in enumerate(self.PAGES):
+        for key, icon, name, color in self.PAGES:
             b = NavButton(icon, name, color)
             b.clicked.connect(lambda _=False, k=key: self.go(k))
-            b.setToolTip(f"Ctrl+{n + 1}")
             self.nav[key] = b
             side.addWidget(b)
             self.stack.addWidget(self.pages[key])
-            QShortcut(QKeySequence(f"Ctrl+{n + 1}"), self, activated=lambda k=key: self.go(k))
+        self._there = {"wsl": bool(wsl.linux_names()), "docker": bool(find("docker")), "vm": False}
+        for n in range(len(self.PAGES)):
+            QShortcut(QKeySequence(f"Ctrl+{n + 1}"), self, activated=lambda n=n: n < len(self._order()) and self.go(self._order()[n]))
+        self._name_linux(wsl.linux_names())
+        self._arrange()
         self.face = RobotFace()
         self.face.clicked.connect(self.say_status)
         self.speaker.talking.connect(self.face.talk)
@@ -268,18 +304,20 @@ class MainWindow(QMainWindow):
         side.addWidget(self.face)
         side.addStretch(1)
         self.pause = GlassButton("Pause", T.Icon.PAUSE)
-        self.pause.setToolTip("Hold the tables still. Alerts and history keep running. (Ctrl+P)")
+        self.pause.setToolTip("Freeze the tables. Alerts and history keep running. (Ctrl+P)")
         self.pause.clicked.connect(self.toggle_pause)
         settings = GlassButton("Settings", T.Icon.SETTINGS)
         settings.clicked.connect(self.open_settings)
+        info = GlassButton("About", T.Icon.INFO)
+        info.clicked.connect(self.open_about)
         self.style_button = GlassButton("Robot style", T.Icon.ROBOT)
         self.style_button.clicked.connect(lambda: self.set_style(not T.ROBOT))
         self.elevate = GlassButton("Run as administrator", T.Icon.SHIELD)
-        self.elevate.setToolTip("Some Windows processes can only be stopped or slowed down by an administrator.")
+        self.elevate.setToolTip("Some Windows processes can only be stopped or changed with administrator rights.")
         self.elevate.clicked.connect(self.restart_as_admin)
-        if self.admin:
+        if self.admin or MAC:
             self.elevate.hide()
-        for b in (self.elevate, self.style_button, self.pause, settings):
+        for b in (self.elevate, self.style_button, self.pause, settings, info):
             side.addWidget(b)
         QShortcut(QKeySequence("Ctrl+P"), self, activated=self.toggle_pause)
         QShortcut(QKeySequence("Ctrl+F"), self, activated=self.focus_search)
@@ -303,11 +341,13 @@ class MainWindow(QMainWindow):
         main.setStretch(1, 1)
         lay.addLayout(main, 1)
 
-        for key in ("win", "wsl", "docker"):
+        for key in ("win", "wsl", "docker", "vm"):
             self.pages[key].act.connect(self.ask)
         self.pages["over"].open_item.connect(self.open_item)
         self.pages["over"].act.connect(self.ask)
         self.pages["over"].details.connect(self.show_details)
+        self.pages["space"].said.connect(lambda head, body, ok: self.toast.show_message(head, body, ok=ok))
+        self.pages["space"].running = lambda: (self.wsl.read if self.wsl else (), bool(self.docker and self.docker.running))
         self.pages["system"].panel_wanted.connect(self.set_panel)
         self.pages["system"].shown.connect(self._watch_system)
         stop_wsl = GlassButton("Shut down WSL", T.Icon.POWER)
@@ -337,18 +377,66 @@ class MainWindow(QMainWindow):
         self.voice_on.toggled.connect(self._set_voice)
         menu.addAction(self.voice_on)
         menu.addSeparator()
+        menu.addAction("Settings", lambda: (self.bring_up(), self.open_settings()))
+        menu.addAction("About", lambda: (self.bring_up(), self.open_about()))
         menu.addAction("Quit", self.quit)
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(lambda why: why == QSystemTrayIcon.ActivationReason.Trigger and self.bring_up())
         self.tray.messageClicked.connect(self._open_alert)
         self._alert_key = None
+        self._lamp = 0
         self.tray.show()
 
+    def _tray_state(self, cpu, mem, disk, level=None):
+        """A lamp on the icon next to the clock when something is full, and the numbers when the mouse rests on it."""
+        busy = "" if disk is None else f"\nDisk {disk:.0f}% busy"        # a Mac does not tell
+        self.tray.setToolTip(f"SysSentinel\nProcessor {cpu:.0f}%\nMemory {mem:.0f}%{busy}")
+        worst = max(cpu, mem if level is None else 0, disk or 0)
+        lamp = max((worst >= self.settings["level_warn"]) + (worst >= self.settings["level_bad"]), level or 0)
+        if lamp != self._lamp:
+            self._lamp = lamp
+            self.tray.setIcon(lamp_icon(self.windowIcon(), T.BAD if lamp == 2 else T.WARN) if lamp else self.windowIcon())
+
     # ------------------------------------------------------------ navigation
+    def _order(self):
+        """The screens in the side bar from top to bottom, without those this computer has no use for."""
+        return [key for key, *_ in self.PAGES if self._there.get(key, True)]
+
+    def _arrange(self):
+        order = self._order()
+        for key, b in self.nav.items():
+            b.setVisible(key in order)
+            if key in order:
+                b.setToolTip(QKeySequence(f"Ctrl+{order.index(key) + 1}").toString(QKeySequence.SequenceFormat.NativeText))
+
+    def _found(self, key, there):
+        """Show or hide a screen when its software appears or goes away."""
+        if self._there[key] != there:
+            self._there[key] = there
+            self._arrange()
+            if not there and self.nav[key].isChecked():
+                self.go("over")
+
+    def _name_linux(self, names):
+        """Call the screen by its name if there is one Linux, else just Linux."""
+        name = wsl.short(names[0]) if len({wsl.short(n) for n in names}) == 1 else "Linux"
+        name = name if len(name) < 11 else "Linux"
+        if T.KIND_NAME["wsl"] != name or self.nav["wsl"].text() != name:
+            T.KIND_NAME["wsl"] = name
+            self.nav["wsl"].setText(name)
+            self.nav["wsl"].setAccessibleName(name)
+            self.pages["wsl"].title.setText(f"{name} in WSL")
+
     def go(self, key):
+        if not self._there.get(key, True):
+            return
         self.nav[key].setChecked(True)
         self.stack.setCurrentWidget(self.pages[key])
         self._watch_system()
+        if self._start:
+            self.vm_sampler.visible = key == "vm"
+            if key == "vm":
+                self.refresh_now()
 
     def find(self, kind, key):
         return next((m for i in self.pages[kind].items for m in (i, *i.children) if m.key == key), None)
@@ -439,7 +527,7 @@ class MainWindow(QMainWindow):
     def toggle_pause(self):
         self.paused = not self.paused
         self.pause.set_label("Resume" if self.paused else "Pause", T.Icon.PLAY if self.paused else T.Icon.PAUSE)
-        for key in ("win", "wsl", "docker"):
+        for key in ("win", "wsl", "docker", "vm"):
             self.pages[key].frozen = self.paused
         if not self.paused:
             self.refresh_now()
@@ -459,13 +547,13 @@ class MainWindow(QMainWindow):
         """How the computer is doing, out loud. Asking again while it talks makes it stop."""
         if self.speaker.busy:
             return self.speaker.stop()
-        self.speaker.say(voice.status(*self.face.values, self.face.words, self.pages["over"].attention.total))
+        self.speaker.say(voice.status(*self.face.values[:2], self.win and self.win.disk_busy, self.face.words, self.pages["over"].attention.total))
 
     def set_style(self, robot, save=True):
         """Only shapes change. Every screen, button and reading stays as it is."""
         T.set_style(robot)
         self.style_button.set_label("Glass style" if robot else "Robot style", T.Icon.GLASS if robot else T.Icon.ROBOT)
-        self.style_button.setToolTip("Back to rounded glass" if robot else "The same screens, built like a robot")
+        self.style_button.setToolTip("Switch to the rounded glass design" if robot else "Switch to the robot design. All screens stay the same.")
         self.face.setVisible(robot)
         QApplication.instance().setStyleSheet(T.stylesheet())
         for w in (*self.findChildren(QWidget), *([self.panel] if self.panel else [])):
@@ -489,27 +577,27 @@ class MainWindow(QMainWindow):
         self.win = s
         pct = s.mem_used / s.mem_total * 100
         self.t_cpu.feed(s.cpu, f"{s.procs} processes", f"{s.threads:,} threads")
-        self.t_mem.feed(pct, f"{T.fmt_bytes(s.mem_used)} used", f"{T.fmt_bytes(s.mem_free)} free")
+        self.t_mem.feed(pct, f"{T.fmt_bytes(s.mem_used)} used", f"{T.fmt_bytes(s.mem_free)} free", level=s.mem_level)
         self.t_disk.feed(s.disk_r, s.disk_w, s.disk_busy)
         self.t_net.feed(s.net_rx, s.net_tx)
-        self.face.feed(s.cpu, pct, s.disk_busy)
+        self.face.feed(s.cpu, pct, s.disk_busy, s.mem_level)
         self.nav["win"].set_value(T.fmt_bytes(s.apps_mem))
         page = self.pages["win"]
         page.feed(s.groups)
-        page.sub.setText(f"{len(s.groups)} apps, {s.procs} processes, {T.fmt_bytes(s.apps_mem)} of their own memory")
+        page.sub.setText(f"{len(s.groups)} apps, {s.procs} processes, " + (
+            f"{T.fmt_bytes(s.asked)} with compressed memory, as in {TASKS}" if MAC else f"{T.fmt_bytes(s.apps_mem)} of their own memory"))
         self.pages["over"].set_windows(s)
         self.live.feed_windows(s)
         self._feed_detail()
 
-        everything = [g for g in s.groups if not g.key.startswith(("g:vmmem", "g:memory compression"))]
-        everything += (self.wsl.items if self.wsl else []) + (self.docker.items if self.docker else [])
+        everything = together(s.groups, self.wsl, self.docker, self.vms)
         self.history.add_total(s.ts, s.cpu, pct)
         added = self.history.add_items(s.ts, everything)
         if self.archive:
             self.archive.add(s.ts, s.cpu, pct, added, self.history.labels)
         if added or len(self.history.totals) < 5:
             self.pages["history"].refresh()
-        for key, title, text, said in self.alerts.check(s.ts, pct, everything):
+        for key, title, text, said in self.alerts.check(s.ts, pct, everything, s.mem_level):
             fresh = s.ts - self._said.get((key, title), 0) > 3600   # the whole explanation once an hour, short reminders between
             self._unsaid[key, title] = said if fresh else voice.again(said)
             if fresh:
@@ -520,13 +608,15 @@ class MainWindow(QMainWindow):
                 if not (self.settings["voice"] and native.silent_message(title, text)):     # the voice takes the place of the beep
                     self.tray.showMessage(title, text, QSystemTrayIcon.MessageIcon.Warning, 8000)
         self._speak_alerts()
-        self.tray.setToolTip(f"CPU {s.cpu:.0f}%, memory {pct:.0f}%")
+        self._tray_state(s.cpu, pct, s.disk_busy, s.mem_level)
 
     def on_wsl(self, s):
         self.wsl = s
         page = self.pages["wsl"]
+        self._found("wsl", s.installed)
+        self._name_linux(s.linux)
         self.nav["wsl"].set_value(T.fmt_bytes(s.mem_ubuntu) if s.items else "off" if not s.running else "")
-        page.feed(s.items, (s.message + " Start it from a terminal with: wsl -d Ubuntu") if "not running" in s.message else s.message)
+        page.feed(s.items, (s.message + f" Start it from a terminal with: wsl -d {s.linux[0]}") if "running" in s.message and s.linux else s.message)
         chips = [(f"{name} {state.lower()}", T.GOOD if state == "Running" else T.SYSTEM) for name, state, _, _ in s.distros]
         if s.nifi:
             chips.insert(0, (f"NiFi {T.fmt_bytes(s.nifi.mem)}, CPU {T.fmt_pct(s.nifi.cpu)}", T.WSL))
@@ -539,6 +629,7 @@ class MainWindow(QMainWindow):
     def on_docker(self, s):
         self.docker = s
         page = self.pages["docker"]
+        self._found("docker", s.installed)
         on = [i for i in s.items if i.extra["state"] == "running"]
         self.nav["docker"].set_value(T.fmt_bytes(s.mem) if s.running else "off")
         page.feed(s.items, s.message)
@@ -549,6 +640,17 @@ class MainWindow(QMainWindow):
         page.stopped.setEnabled(bool(off))
         self.pages["over"].set_docker(s)
 
+    def on_vms(self, s):
+        self.vms = s
+        page = self.pages["vm"]
+        self._found("vm", s.installed)
+        on = [i for i in s.items if i.extra["state"] == "running"]
+        self.nav["vm"].set_value(T.fmt_bytes(s.mem) if s.mem else "off" if not on else "")
+        page.feed(s.items, s.message)
+        page.sub.setText((f"{len(on)} of {len(s.items)} running" + (f", {T.fmt_bytes(s.mem)}" if s.mem else "")
+                          + (f". {s.message}" if s.message else "")) if s.items else s.message)
+        self.pages["over"].set_vms(s)
+
     # ------------------------------------------------------------ actions
     def ask(self, item, action):
         """Confirm, warn where it matters, then run in the background."""
@@ -556,25 +658,30 @@ class MainWindow(QMainWindow):
             return
         blocked = actions.protected_reason(item)
         if blocked and action != "start":
-            self.toast.show_message("Not possible", blocked, ok=False)
+            self.toast.show_message("This action is not available", blocked, ok=False)
             return
         name = item.extra.get("label") or item.name
         verb, doing = {"stop": ("Stop", "Stopping"), "restart": ("Restart", "Restarting"), "start": ("Start", "Starting"),
                        "slow": ("Slow down", "Slowing down"), "slowest": ("Slow down", "Slowing down"),
-                       "normal": ("Set back", "Setting back")}[action]
+                       "normal": ("Restore priority", "Restoring"), "suspend": ("Save", "Saving"), "poweroff": ("Turn off", "Turning off")}[action]
+        if item.kind == "vm" and action == "stop":
+            verb, doing = "Shut down", "Shutting down"
         service = actions.data_service(item) if action in ("stop", "restart") else ""
-        title = f"{verb} {name}?" if action != "normal" else f"Set {name} back to normal?"
+        title = f"{verb} {name}?" if action != "normal" else f"Restore the normal priority of {name}?"
         procs = actions.members(item)
         target = actions.describe(item)
         if item.kind == "win" and 1 < len(procs):
             pids = ", ".join(str(p.pid) for p in procs[:12])
             target += f"\nPID {pids}" + (f" and {len(procs) - 12} more" if len(procs) > 12 else "")
-        ok = ConfirmDialog.ask(self, title, target, actions.consequences(item, action), verb if action != "normal" else "Set to normal",
-                               danger=action in ("stop", "restart"),
-                               warning=("This is a data service", service) if service else None,
-                               must_tick="I understand that work in progress is interrupted" if service else "")
+        warning = ("This is a data service", service) if service else None
+        tick = "I understand that work in progress will be interrupted" if service else ""
+        if action == "poweroff":
+            warning = "This turns the machine off without shutting it down", "Unsaved work inside is lost, and its disk can be damaged. Try Shut down first."
+            tick = "I understand that unsaved work inside will be lost"
+        ok = ConfirmDialog.ask(self, title, target, actions.consequences(item, action), verb,
+                               danger=action in ("stop", "restart", "poweroff"), warning=warning, must_tick=tick)
         if ok and action == "stop" and actions.needs_double_confirm(item):
-            ok = ConfirmDialog.ask(self, "Are you sure about Explorer?", target,
+            ok = ConfirmDialog.ask(self, "Confirm: stop Windows Explorer", target,
                                    ["Your taskbar and desktop will disappear. To bring them back, press Ctrl+Shift+Esc, "
                                     "choose Run new task, and type explorer."], "Stop Explorer")
         if not ok:
@@ -582,22 +689,27 @@ class MainWindow(QMainWindow):
         page = self.pages[item.kind]
         self._busy.add(item.key)
         page.set_busy(item.key, doing + "…")
-        self.toast.show_message(f"{doing} {name}…", "You can keep using the app.", busy=True)
+        self.toast.show_message(f"{doing} {name}…", "You can continue using the app.", busy=True)
 
         def finished(result):
             self._busy.discard(item.key)
             page.set_busy(item.key, "")
             self.toast.show_message(f"{name}", result[1], ok=result[0])
+            if item.kind == "vm":
+                self.vm_sampler.again()
             self.refresh_now()
         self._run(lambda: actions.perform(item, action), finished)
 
     def ask_shutdown(self):
         dk = len([i for i in self.docker.items if i.extra["state"] == "running"]) if self.docker else 0
-        lines = [f"This ends {DISTRO} and everything in it" + (f", and stops Docker with its {dk} running containers." if dk else ".")]
+        names = " and ".join(self.wsl.read or self.wsl.linux) if self.wsl else "Linux"
+        nifi = bool(self.wsl and self.wsl.nifi)
+        lines = [f"This ends {names} and everything in it" + (f", and stops Docker with its {dk} running containers." if dk else ".")]
         if not ConfirmDialog.ask(self, "Shut down all of WSL?", "wsl --shutdown", lines, "Shut down WSL",
-                                 warning=("This stops your data services", "NiFi, ClickHouse and every database in Docker stop at once. "
-                                          "Running loads are interrupted, and you have to start NiFi again yourself."),
-                                 must_tick="I understand that NiFi and Docker will stop"):
+                                 warning=("Everything inside stops immediately", ("NiFi" if nifi else "Every program in Linux")
+                                          + (" and every container and database in Docker stop." if dk else " stops.")
+                                          + " Work in progress is interrupted" + (", and NiFi must be started again manually." if nifi else ".")),
+                                 must_tick="I understand that " + (("NiFi" if nifi else "Linux") + (" and Docker" if dk else "")) + " will stop"):
             return
         self.shutdown_button.setEnabled(False)
         self.toast.show_message("Shutting down WSL…", "This can take a few seconds.", busy=True)
@@ -615,7 +727,7 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------ settings, tray, leaving
     def open_settings(self):
-        d = SettingsDialog(self, self.settings, self.say_status)
+        d = SettingsDialog(self, self.settings, self.say_status, self.open_about)
         if d.exec():
             d.apply()
             T.set_limits(self.settings)
@@ -624,8 +736,36 @@ class MainWindow(QMainWindow):
             self.voice_on.setChecked(self.settings["voice"])
             self._open_archive()
             self.set_panel(self.settings["desktop_panel"])
-            for key in ("win", "wsl", "docker"):
+            if self.panel and self.panel.on_top != self.settings["panel_on_top"]:
+                self.panel.set_on_top(self.settings["panel_on_top"])
+            if self.panel:
+                self.panel.set_small(self.settings["panel_small"])
+            for key in ("win", "wsl", "docker", "vm"):
                 self.pages[key].refresh(True)
+
+    def open_about(self):
+        AboutDialog(QApplication.activeModalWidget() or self, self._report).exec()
+
+    def _report(self):
+        screen = self.screen()
+        size, room = screen.size(), screen.availableSize()
+        return about.report(self.live.sys, self.wsl, self.docker, self.vms,
+                            f"{size.width()} x {size.height()}, free {room.width()} x {room.height()}, scale {screen.devicePixelRatio():g}",
+                            psutil.Process().memory_info().rss, errors.last())
+
+    def welcome(self):
+        """The first start of the program asks whether it should start with the computer."""
+        if getattr(sys, "frozen", False) and not self.settings["asked_start"] and startup.settled():
+            QTimer.singleShot(1500, self._ask_start)
+
+    def _ask_start(self):
+        if not self.isVisible() or self.leaving or QApplication.activeModalWidget():
+            return                      # next time
+        yes = StartDialog(self).exec() == StartDialog.DialogCode.Accepted
+        self.settings["asked_start"] = True
+        if yes and startup.enable(True):
+            self.settings["close_to_tray"] = True
+        self.settings.save()
 
     def _set_voice(self, on):
         if not on:
@@ -655,7 +795,7 @@ class MainWindow(QMainWindow):
 
     def _open_alert(self):
         self.bring_up()
-        kind = {"g": "win", "w": "win", "u": "wsl", "d": "docker"}.get((self._alert_key or "t")[0])
+        kind = {"g": "win", "w": "win", "u": "wsl", "d": "docker", "v": "vm"}.get((self._alert_key or "t")[0])
         if kind and self._alert_key != "total":
             item = self.find(kind, self._alert_key)
             if item and any(flag == "busy" for flag, _ in item.flags):
@@ -666,6 +806,7 @@ class MainWindow(QMainWindow):
             self.go("over")
 
     def restart_as_admin(self):
+        """Windows only. The button is hidden on a Mac."""
         if getattr(sys, "frozen", False):
             exe, args = sys.executable, single.WAIT
             os.environ["PYINSTALLER_RESET_ENVIRONMENT"] = "1"       # let the new copy unpack itself afresh
@@ -674,10 +815,10 @@ class MainWindow(QMainWindow):
         if ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, args, None, 1) > 32:
             self.quit()
         else:
-            self.toast.show_message("Still running as a standard user", "Windows did not give administrator rights.", ok=False)
+            self.toast.show_message("Still running as a standard user", "Administrator rights were not granted.", ok=False)
 
     def closeEvent(self, e):
-        if (self.settings["close_to_tray"] or self.panel) and not self._quitting:
+        if (self.settings["close_to_tray"] or self.panel) and not self.leaving:
             e.ignore()
             self.hide()
             return
@@ -686,20 +827,27 @@ class MainWindow(QMainWindow):
         QApplication.quit()
 
     def quit(self):
-        self._quitting = True
+        self.leaving = True
         self.close()
 
     def shut(self):
+        """Stops every thread and closes the files. Once, however the app is left: the tray, Cmd-Q, the Dock, or a log-off."""
+        if self._shut:
+            return
+        self._shut = True
         if self.panel:
             self.panel.hide()
         self.hide()
         self.tray.hide()
         self.speaker.close()
+        self.pages["space"].stop()
         for t in self.pollers:
             t.stop()
         for t in self.pollers:
             t.wait(6000)
         self.pollers = []
+        self.pool.clear()                               # jobs not started yet
+        self.pool.waitForDone(3000)
         if self.archive:
             self.archive.close(self.history.labels)
             self.archive = None

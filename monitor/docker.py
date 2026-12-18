@@ -18,6 +18,7 @@ _UNITS = {"b": 1, "kb": 1e3, "mb": 1e6, "gb": 1e9, "tb": 1e12,
 class DockerSnapshot:
     def __init__(self):
         self.ts = time.time()
+        self.installed = True
         self.running = False        # is the Docker engine answering
         self.items = []
         self.mem = 0
@@ -90,6 +91,7 @@ class DockerSampler:
             stats.exception()
             self._last_stats = []
             text = str(e)
+            snap.installed = "not installed" not in text
             snap.message = ("Docker is not installed." if "not installed" in text else
                             text if "did not answer" in text else "Docker Desktop is not running.")
             return snap

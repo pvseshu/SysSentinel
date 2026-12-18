@@ -36,7 +36,7 @@ class BusyTracker:
         if not run or now - run[0] < self.MINUTES * 60:
             return ""
         what = "a full processor core" if cores < 1.5 else f"{cores:.0f} processor cores"
-        return f"Nonstop for {span(now - run[0])}, using {what} ({max(cores, self.CORE) / ncpu * 100:.1f}% of this computer)."
+        return f"Running without a break for {span(now - run[0])}, using {what} ({max(cores, self.CORE) / ncpu * 100:.1f}% of this computer)."
 
 
 def span(seconds):

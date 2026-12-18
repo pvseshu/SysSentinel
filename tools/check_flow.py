@@ -11,12 +11,21 @@ import psutil
 from monitor import busy, actions; busy.BusyTracker.MINUTES=0.1
 from monitor.config import Settings
 import pathlib; actions.folder=lambda n:(pathlib.Path(OUT)/n).mkdir(exist_ok=True) or pathlib.Path(OUT)/n
+from monitor import startup; startup.enable=lambda on: print('FAIL the check touched the start entry')
 from PySide6.QtCore import QTimer,QEventLoop,Qt,QPointF,QPoint,qInstallMessageHandler
 from PySide6.QtGui import QPixmap,QColor,QPainter
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QAbstractButton, QApplication
 from ui import theme, dialogs; from ui.main_window import MainWindow
 qInstallMessageHandler(lambda t,c,m: print('QT:',m))
+# Other programs on this computer can be busy too. Whatever the list shows, only our own program may ever be stopped here.
+def own():                              # the launcher of the virtual environment and the Python it starts
+    try: return {child.pid,*(c.pid for c in psutil.Process(child.pid).children())}
+    except psutil.Error: return {child.pid}
+def limited(item,action):
+    if item.kind=='win' and {p.pid for p in actions.members(item)}<=own(): return real(item,action)
+    print('refused to',action,item.name,flush=True); return False,'refused by the check'
+real=actions.perform; actions.perform=limited
 child=subprocess.Popen([sys.executable,'-c','import time\nt=time.time()\nwhile time.time()-t<70: pass'],creationflags=0x08000000)
 app=QApplication([]); app.setStyle('Fusion'); app.setFont(theme.ui(13)); app.setStyleSheet(theme.QSS); app.setQuitOnLastWindowClosed(False)
 sp=os.path.join(OUT,'set2.json'); os.path.exists(sp) and os.remove(sp)
@@ -25,13 +34,18 @@ import ui.system_page as S; S.DesktopPanel._place=lambda self: self.move(9100,10
 def wait(s): l=QEventLoop(); QTimer.singleShot(int(s*1000),l.quit); l.exec()
 def ok(n,c): print('PASS' if c else 'FAIL',n,flush=True)
 def g(x,n): x.grab().save(os.path.join(OUT,f'n_{n}.png'))
+real,keep=(lambda *a:(True,'')),real      # prove the limit first, with an action that does nothing
+from monitor.model import Item
+ok('only its own program can be stopped', [limited(Item('x','win','other, as it should',pid=i),'stop')[0] for i in (os.getpid(),child.pid)]==[False,True]); real=keep
 try:
     ok('style: '+('robot' if ROBOT else 'glass'), theme.ROBOT==ROBOT==w.face.isVisible())
     ok('panel is off by default', not w.panel and not w.settings['desktop_panel'])
     wait(14); ok('no system readings while the screen is hidden', w.sys_poller is None)
     att=w.pages['over'].attention; g(w,'min_over')
-    n=next(i for i,r in enumerate(att.rows) if r[0]=='busy'); pid=att.rows[n][3].pid
-    ok('busy one is flagged, first in the list', n==0 and psutil.Process(pid).cmdline()[-1].endswith('pass'))
+    mine=own(); n=next((i for i,r in enumerate(att.rows) if r[0]=='busy' and r[3].pid in mine),None)
+    if n is None: print('FAIL our busy program is not in the list',[(r[0],r[3].name) for r in att.rows]); child.kill(); os._exit(1)
+    pid=att.rows[n][3].pid
+    ok('busy one is flagged, before all other kinds', all(r[0]=='busy' for r in att.rows[:n]))
     seen={}
     def look():
         seen['stop']=w.detail.view.buttons['stop'].isEnabled(); seen['facts']=dict(w.detail.view.facts.rows); w.detail.view.buttons['stop'].click()
@@ -54,7 +68,7 @@ try:
     ok('panel after ticking it in Settings', w.panel.isVisible() and not t.idle and w.pages['system'].pin.isChecked())
     ok('it sits behind other windows', bool(w.panel.windowFlags()&Qt.WindowType.WindowStaysOnBottomHint))
     pm=QPixmap(w.panel.size()); pm.fill(QColor('#2a0710')); w.panel.render(pm,QPoint(),renderFlags=w.panel.RenderFlag.DrawChildren); pm.save(os.path.join(OUT,'n_panel.png'))
-    w.close(); wait(.5); ok('closing the window keeps the panel', w.panel.isVisible() and not w.isVisible() and len(w.pollers)==4)
+    w.close(); wait(.5); ok('closing the window keeps the panel', w.panel.isVisible() and not w.isVisible() and len(w.pollers)==5)
     w.set_panel(False); wait(.5); ok('closing the panel brings the app back', w.isVisible() and w.panel is None and t.idle and not Settings(sp)['desktop_panel'])
     w.close(); wait(.3); ok('then closing ends everything', not w.pollers)
 finally:

@@ -4,12 +4,14 @@ from __future__ import annotations
 import time
 from collections import deque
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPen
 from PySide6.QtWidgets import QMenu, QSizePolicy, QWidget
 
+from monitor.host import MAC, PANEL
+from monitor.system import CLOUD, HDD, USB, VIRTUAL, Sensors
 from . import pictures, theme as T
-from .widgets import AA, AL, GlassButton, GlassCard, Label, column, paint_spark, row
+from .widgets import AA, AL, GlassButton, GlassCard, Label, column, flow_top, paint_spark, row
 
 POINTS = 60
 CPU_LIMIT, GPU_LIMIT, SSD_LIMIT, DISK_LIMIT = (85, 95), (80, 90), (70, 80), (55, 65)     # warm, too hot, in °C
@@ -95,18 +97,17 @@ def reading(p, x, y, w, name, detail, value, unit, frac, color, limits, words, p
              T.INK3 if not value else T.INK if color is T.CALM else color)
     tube(p, QRectF(x, y + 104, w, 15), frac, color, limits)
     (left, left_color), right = words
-    T.text(p, QRectF(x, y + 125, w - 90, 18), left, T.ui(13, 600), left_color)
+    T.text(p, QRectF(x, y + 125, w - 86, 18), left, T.ui(13, 600), left_color)
     T.text(p, QRectF(x, y + 125, w, 18), right, T.ui(12), T.INK2, AL.AlignRight | AL.AlignVCenter)
 
 
-def heat(live, p, x, y, w, name, model, key, limits, picture):
-    v = getattr(live.sys, key) if live.sys else None
+def heat(p, x, y, w, name, model, v, limits, picture, hint):
     if v is None:
-        word = "" if not live.sys else "Start HWiNFO to see this" if key == "cpu_temp" else "No NVIDIA card answered", T.INK2
+        word = hint, T.INK2
     else:
-        word = ("Normal", T.CALM) if v < limits[0] else ("Hot" if v < limits[1] else "Too hot", tone(v, limits))
+        word = ("Normal", T.CALM) if v < limits[0] else ("High" if v < limits[1] else "Critical", tone(v, limits))
     reading(p, x, y, w, name, model, "" if v is None else f"{v:.1f}", "°C", (v or 0) / 100, tone(v, limits), limits,
-            (word, f"hot from {limits[0]}°"), picture)
+            (word, f"high from {limits[0]}°"), picture)
 
 
 def plot(p, x, y, w, h, trail, color, top):
@@ -132,23 +133,57 @@ def meter(p, x, y, w, label, value, frac):
     tube(p, QRectF(x, y + 23, w, 11), frac, T.level_color(frac * 100), levels())
 
 
+def thread_bars(p, x, y, w, h, cores):
+    """One bar for every processor thread."""
+    step = w / len(cores)
+    wide = max(1.5, min(16.0, step - 2))
+    for n, v in enumerate(cores):
+        cell = QRectF(x + n * step + (step - wide) / 2, y, wide, h)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(1, 7, 26, 130))
+        T.block(p, cell, 2)
+        up = max(2.0, h * min(100.0, v) / 100)
+        fill = QRectF(cell.left(), cell.bottom() - up, wide, up)
+        p.setBrush(T.liquid(cell, T.level_color(v)))
+        T.block(p, fill, min(2.0, up / 2))
+
+
+PICTURE = {HDD: pictures.disk, USB: pictures.stick, CLOUD: pictures.cloud, VIRTUAL: pictures.cloud}
+
+
 def drive(d, p, x, y, w, full=True):
     used = 1 - d.free / d.total if d.total else 0
     limits = DISK_LIMIT if d.spins else SSD_LIMIT
     if full:
-        (pictures.disk if d.spins else pictures.ssd)(p, QRectF(x, y - 7, 62, 36))
-        T.text(p, QRectF(x + 72, y + 2, 30, 22), f"{d.letter}:", T.title(15, 600), elide=False)
-        T.text(p, QRectF(x + 98, y + 3, w - 138, 22), d.model, T.ui(12), T.INK2)
-        T.text(p, QRectF(x, y + 2, w, 22), degrees(d.temp), T.num(15, 500), tone(d.temp, limits) if d.temp else T.INK3,
-               AL.AlignRight | AL.AlignVCenter)
+        PICTURE.get(d.kind, pictures.ssd)(p, QRectF(x, y - 7, 62, 36))
+        T.text(p, QRectF(x + 72, y + 2, w - 110, 22), d.label, T.title(15, 600), elide=False)
+        after = max(98, 80 + T.width(T.title(15, 600), d.label))
+        T.text(p, QRectF(x + after, y + 3, w - 40 - after, 22), d.model, T.ui(12), T.INK2)
+        if d.kind not in (CLOUD, VIRTUAL) and not (MAC and d.temp is None):        # a Mac tells no drive temperatures
+            T.text(p, QRectF(x, y + 2, w, 22), degrees(d.temp), T.num(15, 500), tone(d.temp, limits) if d.temp else T.INK3,
+                   AL.AlignRight | AL.AlignVCenter)
         tube(p, QRectF(x, y + 36, w, 11), used, T.level_color(used * 100), levels())
-        pair(p, x, y + 51, w, f"{'Hard disk' if d.spins else 'SSD'}, {used * 100:.0f}% full", f"{size(d.free)} free of {size(d.total)}",
+        pair(p, x, y + 51, w, f"{d.kind}, {used * 100:.0f}% full", f"{size(d.free)} free of {size(d.total)}",
              T.INK2, 12)
         return 72
-    pair(p, x, y, w, f"{d.letter}:   {size(d.free)} free of {size(d.total)}", degrees(d.temp),
+    pair(p, x, y, w, f"{d.label}   {size(d.free)} free of {size(d.total)}", "" if d.kind in (CLOUD, VIRTUAL) or MAC and d.temp is None
+         else degrees(d.temp),
          tone(d.temp, limits) if d.temp and d.temp >= limits[0] else T.INK)
     T.bar(p, QRectF(x, y + 22, w, 6), used, T.level_color(used * 100))
     return 34
+
+
+def kind_and_system(s):
+    """('MacBook Air', 'macOS 14.6'), without the kind when the name already says it, as in "Seshu's MacBook Air"."""
+    model = s.model if s.model and s.model.lower() not in (s.host or "").lower() else None
+    return model, s.os
+
+
+def _heats(s, gpus):
+    """The large temperatures at the foot of the panel. A Mac tells none, so there it shows only those it knows."""
+    out = (("cpu_temp", "Processor", s and s.cpu_name, CPU_LIMIT),
+           ("gpu_temp", "Graphics", s and s.gpu_name, GPU_LIMIT))[:2 if gpus or not s else 1]
+    return [h for h in out if not MAC or s and getattr(s, h[0]) is not None]
 
 
 def addresses(live):
@@ -179,31 +214,91 @@ class Board(QWidget):
         self.paint(self.live, p, self.width(), self.height())
 
 
+def cards(s):
+    """The graphics cards that say something. A computer without one gives its place to the processor."""
+    return [g for g in s.gpus if g.load is not None or g.temp is not None or g.total] if s else []
+
+
 def _chips_board(live, p, w, h):
-    s, win, gap = live.sys, live.win, 24
-    each = (h - gap) / 2
-    heat(live, p, 0, 0, w, "Processor", s and s.cpu_name, "cpu_temp", CPU_LIMIT, processor(s))
-    if win:
-        meter(p, 0, 154, w, "Load", T.fmt_pct(win.cpu), win.cpu / 100)
-        cpu = live.trails["cpu"]
-        plot(p, 0, 198, w, each - 198, cpu, T.level_color(win.cpu), max(20, max(cpu) * 1.2))
-    y = each + gap
-    heat(live, p, 0, y, w, "Graphics", s and s.gpu_name, "gpu_temp", GPU_LIMIT, pictures.card)
-    if s and s.gpu_load is not None:
-        meter(p, 0, y + 154, w, "Load", f"{s.gpu_load:.0f}%", s.gpu_load / 100)
-        if s.gpu_total:
-            meter(p, 0, y + 196, w, "Graphics memory", f"{T.fmt_bytes(s.gpu_used or 0)} of {T.fmt_bytes(s.gpu_total)}",
-                  (s.gpu_used or 0) / s.gpu_total)
-            plot(p, 0, y + 242, w, each - 242, live.trails["gpu_load"], T.level_color(s.gpu_load), 100)
+    s, gap, gpus = live.sys, 22, cards(live.sys)
+    if s and not gpus:
+        return _processor(live, p, w, h)
+    needs = 230 + 46 * (len(gpus) - 1) if gpus else 190
+    spare = max(0.0, h - gap - 188 - needs)
+    top = 188 + min(spare, max(spare * 0.6, min(spare, 64)))        # the processor has more to show
+    _processor(live, p, w, top)
+    _graphics(live, gpus, p, top + gap, w, h - top - gap)
+
+
+def _processor(live, p, w, h):
+    s, win = live.sys, live.win
+    heat(p, 0, 0, w, "Processor", s and s.cpu_name, s and s.cpu_temp, CPU_LIMIT, processor(s), Sensors.HINT[0] if s else "")
+    if not win:
+        return
+    cores, threads = s and s.cores, len(win.cores)
+    what = f"Load, {cores} cores, {threads} threads" if cores else f"Load, {threads} threads"
+    meter(p, 0, 154, w, what, T.fmt_pct(win.cpu) + (f" at {s.cpu_ghz:.1f} GHz" if s and s.cpu_ghz else ""), win.cpu / 100)
+    y, left = 200, h - 200
+    if left >= 44:
+        tall = min(left - 20, max(26, min(70, (left - 20) * 0.45 if left > 110 else left - 20)))
+        T.text(p, QRectF(0, y, w, 16), f"Each thread, the busiest at {max(win.cores):.0f}%", T.ui(12), T.INK2)
+        thread_bars(p, 0, y + 20, w, tall, win.cores)
+        y, left = y + tall + 32, left - tall - 32
+    if h > 420 and left > 80:           # no graphics card: room for a few facts
+        for label, value in (("Processes", f"{win.procs:,}"), ("Threads of all programs", f"{win.threads:,}"), ("Running for", T.fmt_age(s.boot))):
+            pair(p, 0, y, w, label, value)
+            y, left = y + 26, left - 26
+        y, left = y + 8, left - 8
+    cpu = live.trails["cpu"]
+    plot(p, 0, y, w, left, cpu, T.level_color(win.cpu), max(20, max(cpu) * 1.2))
+
+
+def _graphics(live, gpus, p, y, w, h):
+    """The strongest card in full, any other one as two lines."""
+    g = gpus[0] if gpus else None
+    end, at, picture = y + h, y + 154, pictures.card
+    if g and g.shared and MAC:                      # no card in there, the graphics are a part of the chip
+        picture = lambda p, r: pictures.chip(p, r, "GPU")       # noqa: E731
+    title = "Graphics" if len(gpus) < 2 else f"Graphics, {len(gpus)} cards"
+    plain = g and g.temp is None and g.load is not None         # without a temperature, the load is the large number
+    if plain:
+        reading(p, 0, y, w, title, g.name, f"{g.load:.0f}", "%", g.load / 100, T.level_color(g.load), levels(),
+                (("Load", T.INK2), "no temperature from macOS" if MAC else "no temperature reported"), picture)
+    else:
+        heat(p, 0, y, w, title, g and g.name, g and g.temp, GPU_LIMIT, picture, Sensors.HINT[1] if g else "")
+    if not g:
+        return
+    if g.load is not None and not plain:
+        meter(p, 0, at, w, "Load", f"{g.load:.0f}%", g.load / 100)
+        at += 42
+    if g.total:
+        meter(p, 0, at, w, memory_word(g), f"{T.fmt_bytes(g.used or 0)} of {T.fmt_bytes(g.total)}", (g.used or 0) / g.total)
+        at += 46
+    for other in gpus[1:]:
+        if at + 34 > end + 2:
+            break
+        facts = [f"{other.load:.0f}%"] if other.load is not None else []
+        facts += [f"{T.fmt_bytes(other.used or 0)} of {T.fmt_bytes(other.total)}"] if other.total and w > 330 else []
+        facts += [degrees(other.temp)] if other.temp is not None else []
+        pair(p, 0, at, w, other.name, ", ".join(facts), T.INK if other.temp is None or other.temp < GPU_LIMIT[0] else tone(other.temp, GPU_LIMIT))
+        tube(p, QRectF(0, at + 23, w, 11), (other.load or 0) / 100, T.level_color(other.load or 0), levels())
+        at += 46
+    if g.load is not None:
+        plot(p, 0, at, w, end - at, live.trails["gpu_load"], T.level_color(g.load), 100)
+
+
+def memory_word(g):
+    return "Shared memory" if g.shared else "Graphics memory"
 
 
 def _storage_board(live, p, w, h):
     s, win = live.sys, live.win
     if win:
         part = win.mem_used / win.mem_total
-        word = {T.CALM.name(): "Plenty free", T.WARN.name(): "Getting full", T.BAD.name(): "Almost full"}[T.level_color(part * 100).name()]
+        color = T.memory_color(part * 100, win.mem_level)
+        word = {T.CALM.name(): "Normal", T.WARN.name(): "High", T.BAD.name(): "Critical"}[color.name()]
         reading(p, 0, 0, w, "Memory", f"{T.fmt_bytes(s.ram)} installed" if s and s.ram else "", *T.split_bytes(win.mem_used), part,
-                T.level_color(part * 100), levels(), ((word, T.level_color(part * 100)), f"{T.fmt_bytes(win.mem_free)} free, {part * 100:.0f}% used"), pictures.memory)
+                color, levels() if win.mem_level is None else None, ((word, color), f"{T.fmt_bytes(win.mem_free)} free, {part * 100:.0f}% used"), pictures.memory)
     y = 172
     T.text(p, QRectF(0, y, w, 20), "Drives", T.title(14, 600))
     y += 30
@@ -214,14 +309,13 @@ def _storage_board(live, p, w, h):
     for d in shown:
         y += drive(d, p, 0, y, w) + gap
     if len(shown) < len(drives):
-        T.text(p, QRectF(0, y - 4, w, 18), "More on " + ", ".join(d.letter + ":" for d in drives[len(shown):])
-               + " in a taller window", T.ui(12), T.INK3)
+        T.text(p, QRectF(0, y - 4, w, 18), "Enlarge the window to see " + ", ".join(d.label for d in drives[len(shown):]), T.ui(12), T.INK3)
 
 
 def _network_board(live, p, w, h):
     T.text(p, QRectF(0, 0, w, 20), "Network", T.title(14, 600))
     pictures.globe(p, QRectF(w - 60, 0, 60, 60))
-    rx, tx, half = live.trails["rx"], live.trails["tx"], w / 2
+    rx, tx, half = live.trails["rx"], live.trails["tx"], (w + 12) / 2
     for n, (label, trail, color) in enumerate((("Down", rx, T.ICE), ("Up", tx, DEEP))):
         x = n * half
         p.setPen(Qt.PenStyle.NoPen)
@@ -231,15 +325,15 @@ def _network_board(live, p, w, h):
         T.number(p, x, 86, *T.split_rate(trail[-1] if trail else 0), 30)
     facts = addresses(live)
     room = max(50, (h - 28 * 3 - 102 - 34 - 8) / 2)         # two plots, the line between them, three facts
-    top = max(max(rx, default=0), max(tx, default=0), 256 * T.KB) * 1.15
     box = QRectF(0, 102, w, room)
-    for b in (box, box.translated(0, box.height() + 34)):
+    left = QRectF(0, 102, half - 12, room)
+    right = left.translated(half, 0)
+    for b in (left, right, box.translated(0, box.height() + 34)):
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor(1, 7, 26, 110))
         T.block(p, b, 9)
-    inner = box.adjusted(5, 8, -5, -5)
-    paint_spark(p, inner, tx, DEEP, top, fill=False, capacity=POINTS)
-    paint_spark(p, inner, rx, T.ICE, top, capacity=POINTS)
+    paint_spark(p, left.adjusted(5, 8, -5, -5), rx, T.ICE, flow_top(rx), capacity=POINTS)
+    paint_spark(p, right.adjusted(5, 8, -5, -5), tx, DEEP, flow_top(tx), capacity=POINTS)
     pings = live.trails["ping"]
     second = box.translated(0, box.height() + 34)
     T.text(p, QRectF(0, box.bottom() + 9, w, 20), f"Ping, last two minutes (scale to {max(40, max(pings, default=0) * 1.2):.0f} ms)",
@@ -259,9 +353,11 @@ class SystemPage(QWidget):
         super().__init__(parent)
         self.live = live
         self.sub = Label("Reading…", T.ui(13), T.INK2)
-        self.pin = GlassButton("Show on desktop", T.Icon.PANEL)
+        self.pin = GlassButton("Floating panel" if MAC else "Show on desktop", T.Icon.PANEL)
         self.pin.setCheckable(True)
-        self.pin.setToolTip("A small panel with these readings on your desktop. Drag it anywhere; right-click it for more.")
+        self.pin.setToolTip("Shows these readings in a small panel that floats above your windows. Drag to move it, right-click for "
+                            "options." if MAC else "Shows these readings as a small panel on the desktop, behind your windows. Drag to "
+                            "move it, right-click for options.")
         self.pin.clicked.connect(self.panel_wanted)
         head = row(column(Label("System", T.title(20, 600)), self.sub, spacing=1), None, self.pin, margins=(8, 4, 6, 2))
         self.boards, cards = [], row(spacing=4)
@@ -279,7 +375,7 @@ class SystemPage(QWidget):
             return
         s = self.live.sys
         if s:
-            self.sub.setText(f"{s.host}, {s.os}, running for {T.fmt_age(s.boot)}")
+            self.sub.setText(", ".join(filter(None, (s.host, *kind_and_system(s)))) + f", running for {T.fmt_age(s.boot)}")
         for b in self.boards:
             b.update()
 
@@ -297,40 +393,71 @@ class DesktopPanel(QWidget):
     open_app = Signal()
     closed = Signal()
     quit_app = Signal()
-    W, PAD = 344, 30
+    W, SMALL, PAD = 344, 244, 30
 
     def __init__(self, live, settings):
         super().__init__(None, self._flags(settings["panel_on_top"]))
         self.live, self.settings, self._drag, self._moved = live, settings, None, False
+        self.on_top, self.small = settings["panel_on_top"], MAC and settings["panel_small"]
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
-        self.setWindowTitle("SysSentinel panel")
+        self.setAttribute(Qt.WidgetAttribute.WA_MacAlwaysShowToolWindow)    # or it hides when another app is in front
+        self.setWindowTitle(f"SysSentinel {PANEL}")
         self.setToolTip("")
-        self.resize(self.W, self._height())
+        self.resize(self._width(), self._height())
         self._place()
 
     @staticmethod
     def _flags(on_top):
         W = Qt.WindowType
+        on_top = on_top or MAC                          # a Mac floats it: below the windows it was never seen
         return W.Tool | W.FramelessWindowHint | W.NoDropShadowWindowHint | (W.WindowStaysOnTopHint if on_top else W.WindowStaysOnBottomHint)
 
+    def _width(self):
+        return self.SMALL if self.small else self.W
+
     def _height(self):
-        return 592 + 38 * len(self.live.sys.drives if self.live.sys else ())
+        s = self.live.sys
+        if self.small:
+            return 62 + 44 * (2 + bool(cards(s)) + bool(s and s.drives)) + 74 if s else 290
+        if not s:
+            return 592
+        gpus, heats = cards(s), len(_heats(s, cards(s)))
+        return 344 + 38 * len(s.drives) + sum(38 + 38 * bool(g.total) for g in gpus) + (6 if gpus else 0) + 76 * heats + 14 * bool(heats)
 
     def _place(self):
         try:
             at = QPoint(*(int(v) for v in self.settings["panel_pos"].split(",")))
         except (TypeError, ValueError):
             at = None
-        if at is None or not QGuiApplication.screenAt(at + QPoint(self.W // 2, 40)):      # never opens on a missing monitor
+        if at is None or not QGuiApplication.screenAt(at + QPoint(self._width() // 2, 40)):     # never opens on a missing monitor
             area = QGuiApplication.primaryScreen().availableGeometry()
-            at = QPoint(area.right() - self.W - 18, area.top() + 18)
+            at = QPoint(area.right() - self._width() - 18, area.top() + 18)
         self.move(at)
 
+    def showEvent(self, e):
+        super().showEvent(e)
+        if MAC:
+            from monitor.native_mac import float_everywhere
+            float_everywhere(self.winId())
+
     def refresh(self):
-        if self.height() != self._height():
-            self.resize(self.W, self._height())
+        if self.size() != QSize(self._width(), self._height()):
+            self.resize(self._width(), self._height())
         self.update()
+
+    def set_small(self, on):
+        on = MAC and on
+        if on != self.small:
+            right = self.x() + self.width()                 # keep its right edge where it was
+            self.small = on
+            self.settings["panel_small"] = on
+            self.settings.save()
+            self.resize(self._width(), self._height())
+            self.move(right - self.width(), self.y())
+            self.settings["panel_pos"] = f"{self.x()},{self.y()}"
+            self.settings.save()
+            self.update()
 
     def paintEvent(self, _):
         p = QPainter(self)
@@ -341,9 +468,12 @@ class DesktopPanel(QWidget):
         p.drawPath(T.pane(pane, 22))
         T.glass(p, pane, 22, T.WIN, 1.1)
         live, s, win = self.live, self.live.sys, self.live.win
+        if self.small:
+            return self._paint_small(p, live, s, win)
         x, w, y = self.PAD, self.width() - 2 * self.PAD, 24
         T.text(p, QRectF(x, y, w, 30), s.host if s else "Reading…", T.title(22, 600), T.INK, AL.AlignCenter)
-        T.text(p, QRectF(x, y + 29, w, 18), f"{s.os}, up {T.fmt_age(s.boot)}" if s else "", T.ui(12), T.INK2, AL.AlignCenter)
+        T.text(p, QRectF(x, y + 29, w, 18), ", ".join(filter(None, kind_and_system(s))) + f", up {T.fmt_age(s.boot)}" if s else "", T.ui(12),
+               T.INK2, AL.AlignCenter)
         y += 64
         if win:
             pair(p, x, y, w, f"Processor, {len(win.cores)} threads", T.fmt_pct(win.cpu))
@@ -351,15 +481,18 @@ class DesktopPanel(QWidget):
                         max(20, max(live.trails["cpu"]) * 1.2), capacity=POINTS)
             part = win.mem_used / win.mem_total
             pair(p, x, y + 58, w, "Memory", f"{T.fmt_bytes(win.mem_used)} of {T.fmt_bytes(win.mem_total)}")
-            T.bar(p, QRectF(x, y + 80, w, 6), part, T.level_color(part * 100))
+            T.bar(p, QRectF(x, y + 80, w, 6), part, T.memory_color(part * 100, win.mem_level))
         y += 98
-        if s and s.gpu_load is not None:
-            pair(p, x, y, w, "Graphics card", f"{s.gpu_load:.0f}%")
-            T.bar(p, QRectF(x, y + 22, w, 6), s.gpu_load / 100, T.level_color(s.gpu_load))
-            if s.gpu_total:
-                pair(p, x, y + 38, w, "Graphics memory", f"{T.fmt_bytes(s.gpu_used or 0)} of {T.fmt_bytes(s.gpu_total)}")
-                T.bar(p, QRectF(x, y + 60, w, 6), (s.gpu_used or 0) / s.gpu_total, T.level_color((s.gpu_used or 0) / s.gpu_total * 100))
-        y += 82
+        gpus = cards(s)
+        for g in gpus:
+            pair(p, x, y, w, "Graphics card" if len(gpus) == 1 else g.name, "–" if g.load is None else f"{g.load:.0f}%")
+            T.bar(p, QRectF(x, y + 22, w, 6), (g.load or 0) / 100, T.level_color(g.load or 0))
+            y += 38
+            if g.total:
+                pair(p, x, y, w, memory_word(g), f"{T.fmt_bytes(g.used or 0)} of {T.fmt_bytes(g.total)}")
+                T.bar(p, QRectF(x, y + 22, w, 6), (g.used or 0) / g.total, T.level_color((g.used or 0) / g.total * 100))
+                y += 38
+        y += 6 if gpus else 0
         for d in s.drives if s else ():
             drive(d, p, x, y, w, full=False)
             y += 38
@@ -368,9 +501,9 @@ class DesktopPanel(QWidget):
         for label, value, color in rows + addresses(live):
             pair(p, x, y, w, label, value, color)
             y += 26
-        y += 14
-        for key, name, model, limits in (("cpu_temp", "Processor", s and s.cpu_name, CPU_LIMIT),
-                                         ("gpu_temp", "Graphics", s and s.gpu_name, GPU_LIMIT)):
+        heats = _heats(s, gpus)
+        y += 14 if heats else 0
+        for key, name, model, limits in heats:
             v = getattr(s, key) if s else None
             color = tone(v, limits)
             T.number(p, x, y + 34, "–" if v is None else f"{v:.1f}", "" if v is None else "°C", 38, T.INK if v is None or v < limits[0] else color)
@@ -379,6 +512,33 @@ class DesktopPanel(QWidget):
             T.text(p, QRectF(x + 120, y + 19, w - 120, 18), model or "", T.ui(12), T.INK2, AL.AlignRight | AL.AlignVCenter)
             tube(p, QRectF(x, y + 46, w, 11), (v or 0) / 100, color, limits)
             y += 76
+
+    def _paint_small(self, p, live, s, win):
+        """Processor, memory, graphics, the first drive and the network: a number and a bar each."""
+        x, w, y = 26, self.width() - 52, 22
+        T.text(p, QRectF(x, y, w, 22), s.host if s else "Reading…", T.title(15, 600), T.INK, AL.AlignCenter)
+        y += 40
+        if not win:
+            return
+        rows = []
+        temp = f", {s.cpu_temp:.0f}°" if s and s.cpu_temp is not None else ""
+        rows.append(("Processor", f"{T.fmt_pct(win.cpu)}{temp}", win.cpu / 100, T.level_color(win.cpu)))
+        part = win.mem_used / win.mem_total
+        rows.append(("Memory", f"{T.fmt_bytes(win.mem_used)} of {T.fmt_bytes(win.mem_total)}", part, T.memory_color(part * 100, win.mem_level)))
+        g = (cards(s) or [None])[0]
+        if g:
+            heat = f", {g.temp:.0f}°" if g.temp is not None else ""
+            rows.append(("Graphics", f"{'–' if g.load is None else f'{g.load:.0f}%'}{heat}", (g.load or 0) / 100, T.level_color(g.load or 0)))
+        d = s.drives[0] if s and s.drives else None
+        if d:
+            used = 1 - d.free / d.total if d.total else 0
+            rows.append((d.label, f"{size(d.free)} free", used, T.level_color(used * 100)))
+        for label, value, frac, color in rows:
+            pair(p, x, y, w, label, value)
+            T.bar(p, QRectF(x, y + 23, w, 6), frac, color)
+            y += 44
+        pair(p, x, y, w, "Down", T.fmt_rate(win.net_rx))
+        pair(p, x, y + 24, w, "Up", T.fmt_rate(win.net_tx))
 
     # -- moving and the menu --
     def mousePressEvent(self, e):
@@ -402,17 +562,24 @@ class DesktopPanel(QWidget):
     def contextMenuEvent(self, e):
         menu = QMenu(self)
         menu.addAction("Open SysSentinel", self.open_app.emit)
-        top = menu.addAction("Keep above other windows")
-        top.setCheckable(True)
-        top.setChecked(self.settings["panel_on_top"])
-        top.toggled.connect(self.set_on_top)
+        if not MAC:                                     # on a Mac it always floats
+            top = menu.addAction("Keep above other windows")
+            top.setCheckable(True)
+            top.setChecked(self.settings["panel_on_top"])
+            top.toggled.connect(self.set_on_top)
+        else:
+            small = menu.addAction("Small")
+            small.setCheckable(True)
+            small.setChecked(self.small)
+            small.toggled.connect(self.set_small)
         menu.addSeparator()
-        menu.addAction("Close this panel", self.closed.emit)
+        menu.addAction(f"Close this {PANEL}", self.closed.emit)
         menu.addAction("Quit SysSentinel", self.quit_app.emit)
         menu.exec(e.globalPos())
         menu.deleteLater()
 
     def set_on_top(self, on):
+        self.on_top = on
         self.settings["panel_on_top"] = on
         self.settings.save()
         self.setWindowFlags(self._flags(on))            # this hides the window

@@ -1,11 +1,11 @@
-"""Processes inside Ubuntu WSL.
+"""Processes inside the Linux systems of WSL: Ubuntu, Debian, Kali, whatever is installed.
 
 Two traps this module avoids:
-* `free` inside Ubuntu describes the whole WSL virtual machine, which Docker shares. Ubuntu's own memory is
+* `free` inside Linux describes the whole WSL virtual machine, which Docker shares. The memory of Linux itself is
   the sum of its processes.
 * `ps` reports CPU as an average since the process started. Current CPU needs two readings of /proc.
 
-A stopped distro is never touched, because any `wsl -d Ubuntu` command would start it again.
+A stopped system is never touched, because any `wsl -d <name>` command would start it again.
 """
 from __future__ import annotations
 
@@ -13,11 +13,17 @@ import re
 import time
 
 from .busy import BusyTracker
+from .host import MAC
 from .model import Item
 from .shell import CommandError, run
 from .windows import NCPU
 
-DISTRO = "Ubuntu"
+if not MAC:
+    import winreg
+
+_LXSS = r"Software\Microsoft\Windows\CurrentVersion\Lxss"
+_NOT_LINUX = re.compile(r"docker-desktop|rancher-desktop|podman-", re.I)        # container engines, shown as Docker
+_STATES = {"running", "stopped", "installing", "uninstalling", "converting"}
 
 _SCRIPT = r"""
 echo "#SELF $$ $(id -un) $(getconf CLK_TCK)"
@@ -29,16 +35,45 @@ exit 0
 """
 
 
+def names():
+    """The Linux systems installed for this user. Read from the registry: without WSL, wsl.exe would offer to install it."""
+    if MAC:
+        return []
+    out = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _LXSS) as key:
+            for n in range(winreg.QueryInfoKey(key)[0]):
+                with winreg.OpenKey(key, winreg.EnumKey(key, n)) as one:
+                    try:
+                        out.append(winreg.QueryValueEx(one, "DistributionName")[0])
+                    except OSError:
+                        continue                                # half installed
+    except OSError:
+        pass
+    return out
+
+
+def linux_names():
+    return [n for n in names() if not _NOT_LINUX.match(n)]
+
+
+def short(name):
+    """'Ubuntu' for Ubuntu-24.04, for places with little room."""
+    return re.split(r"[-_.]?\d", name, maxsplit=1)[0] or name
+
+
 class WslSnapshot:
     def __init__(self):
         self.ts = time.time()
+        self.installed = False
+        self.linux = []             # names of the Linux systems, without the container engines
+        self.read = []              # those that were running and read
         self.distros = []           # [(name, state, version, is_default)]
         self.running = False
         self.items = []
         self.mem_ubuntu = 0         # sum of Ubuntu's processes
         self.vm_total = self.vm_used = self.vm_cache = 0
         self.cpu = 0.0
-        self.user = ""
         self.message = ""
         self.nifi = None
 
@@ -49,7 +84,7 @@ def parse_distros(text):
         default = line.lstrip().startswith("*")
         parts = line.replace("*", " ", 1).split()
         if len(parts) >= 3:
-            out.append((" ".join(parts[:-2]), parts[-2], parts[-1], default))
+            out.append((parts[0], " ".join(parts[1:-1]), parts[-1], default))        # in some languages the state is two words
     return out
 
 
@@ -110,55 +145,78 @@ def parse_sample(text):
 
 class WslSampler:
     def __init__(self):
-        self._prev, self._t, self.busy = {}, None, BusyTracker()
+        self._prev, self._t, self.busy = {}, {}, BusyTracker()
+
+    def _states(self, snap):
+        """[(name, state, version, is_default)], with the state in English."""
+        rows = parse_distros(run(["wsl.exe", "-l", "-v"]))
+        if any(state.lower() not in _STATES for _, state, _, _ in rows):        # Windows in another language
+            try:
+                on = set(run(["wsl.exe", "-l", "--running", "-q"]).replace("\x00", "").split())
+            except CommandError:
+                on = set()                                      # it fails when nothing runs
+            rows = [(name, "Running" if name in on else "Stopped", version, default) for name, _, version, default in rows]
+        return rows
 
     def sample(self) -> WslSnapshot:
         snap = WslSnapshot()
+        snap.linux = linux_names()
+        snap.installed = bool(snap.linux)
+        if not snap.installed:
+            snap.message = "No Linux system is installed in WSL."
+            return snap
         try:
-            snap.distros = parse_distros(run(["wsl.exe", "-l", "-v"]))
+            snap.distros = self._states(snap)
         except CommandError as e:
             snap.message = f"WSL is not available: {e}"
             return snap
-        state = next((d[1] for d in snap.distros if d[0] == DISTRO), None)
-        if state != "Running":
-            self._prev, self._t = {}, None
-            snap.message = f"{DISTRO} is not running." if state else f"No WSL system named {DISTRO} is installed."
+        running = [name for name, state, _, _ in snap.distros if state == "Running" and name in snap.linux]
+        for name in [n for n in self._t if n not in running]:
+            del self._t[name]
+            self._prev = {k: v for k, v in self._prev.items() if k[0] != name}
+        if not running:
+            snap.message = f"{snap.linux[0]} is not running." if len(snap.linux) == 1 else "No Linux system is running."
             return snap
-        try:
-            text = run(["wsl.exe", "-d", DISTRO, "--exec", "sh", "-s"], stdin=_SCRIPT)
-        except CommandError as e:
-            snap.running, snap.message = True, str(e)
-            return snap
-        t = time.perf_counter()
-        dt = t - self._t if self._t else None
-        self._t = t
-        self.fill(snap, parse_sample(text), dt)
+        snap.running = True
+        for name in running:
+            try:
+                text = run(["wsl.exe", "-d", name, "--exec", "sh", "-s"], stdin=_SCRIPT)
+            except CommandError as e:
+                snap.message = f"{name}: {e}"
+                continue
+            t = time.perf_counter()
+            dt = t - self._t[name] if name in self._t else None
+            self._t[name] = t
+            self.fill(snap, parse_sample(text), dt, name)
+            snap.read.append(name)
+        self.finish(snap)
         return snap
 
-    def fill(self, snap, parsed, dt):
-        self_pid, snap.user, hz, mem, stat, io, ps = parsed
-        snap.running = True
+    def fill(self, snap, parsed, dt, distro="Ubuntu"):
+        """Add the processes of one Linux system."""
+        self_pid, user_here, hz, mem, stat, io, ps = parsed
+        # Every system in WSL shares one virtual machine, so these are the same whoever answers.
         snap.vm_total = mem.get("MemTotal", 0)
         snap.vm_cache = mem.get("Cached", 0) + mem.get("Buffers", 0)
         snap.vm_used = max(0, snap.vm_total - mem.get("MemFree", 0) - snap.vm_cache)
-        cur = {}
+        cur = {k: v for k, v in self._prev.items() if k[0] != distro}
         for pid, user, ni, rss, etimes, args in ps:
             comm, ppid, ticks, threads, start = stat.get(pid, ("?", 0, 0, 0, 0))
             if pid == self_pid or ppid == self_pid or not start:
                 continue                                        # this app's own reading command
             rw = io.get(pid, {})
             now = (start, ticks, rw.get("read", 0), rw.get("write", 0))
-            cur[pid] = now
-            old = self._prev.get(pid)
+            cur[distro, pid] = now
+            old = self._prev.get((distro, pid))
             cpu = rd = wr = 0.0
             if dt and old and old[0] == start:
                 cpu = max(0.0, (ticks - old[1]) / hz / dt / NCPU * 100)
                 rd, wr = max(0, now[2] - old[2]) / dt, max(0, now[3] - old[3]) / dt
             name, role = friendly_name(comm, args)
-            it = Item(f"u{pid}:{start}", "wsl", name, sub="" if name.startswith(comm) else comm,
+            it = Item(f"u{distro}:{pid}:{start}", "wsl", name, sub="" if name.startswith(comm) else comm,
                       pid=pid, ppid=ppid, cpu=min(cpu, 100.0), mem=rss, rd=rd, wr=wr, started=snap.ts - etimes,
                       user=user, cmd=args, threads=threads, priority=ni)
-            it.extra.update(role=role, comm=comm, start=start, io=pid in io, default_user=snap.user)
+            it.extra.update(role=role, comm=comm, start=start, io=pid in io, default_user=user_here, distro=distro)
             snap.items.append(it)
             snap.mem_ubuntu += rss
             snap.cpu += it.cpu
@@ -167,6 +225,8 @@ class WslSampler:
                 it.extra["heap"] = heap[1] if heap else ""
                 snap.nifi = it
         self._prev = cur
+
+    def finish(self, snap):
         self.busy.feed(snap.ts, {i.key: (i.cpu * NCPU / 100, 0) for i in snap.items})
         for it in snap.items:
             why = self.busy.reason(it.key, snap.ts, it.cpu * NCPU / 100, NCPU)

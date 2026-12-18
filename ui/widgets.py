@@ -172,6 +172,11 @@ def paint_spark(p, rect, values, color, top, fill=True, capacity=None):
     p.drawPolyline(poly)
 
 
+def flow_top(values):
+    """The upper end of the scale for a speed. A few kilobytes stay near the ground instead of filling the graph."""
+    return max(max(values, default=0), 256 * T.KB) * 1.15
+
+
 class Animated(QWidget):
     """Eases shown values towards new ones. Skips the animation when hidden or when nothing visible changes."""
 
@@ -206,13 +211,13 @@ class GaugeTile(Animated):
 
     def __init__(self, name, parent=None):
         super().__init__(parent)
-        self.name, self.lines = name, ()
+        self.name, self.lines, self.level = name, (), None
         self.trail = deque(maxlen=self.POINTS)
         self._shown = [0.0]
         self.setMinimumSize(210, 118)
 
-    def feed(self, pct, *lines):
-        self.lines = lines
+    def feed(self, pct, *lines, level=None):
+        self.lines, self.level = lines, level
         self.trail.append(pct)
         self.setAccessibleName(f"{self.name} {pct:.0f} percent, {', '.join(lines)}")
         self.glide([pct], 0.4)
@@ -221,14 +226,14 @@ class GaugeTile(Animated):
         p = QPainter(self)
         pane = QRectF(self.rect()).adjusted(6, 4, -6, -6)
         pct = self._shown[0]
-        color = T.level_color(pct)
+        color = T.memory_color(pct, self.level)
         T.glass(p, pane, tint=color if color is not T.CALM else None, lift=1.4 if color is not T.CALM else 1.0)
         p.setRenderHint(AA)
         d = pane.height() - 28
         ring = QRectF(pane.left() + 16, pane.top() + 14, d, d)
         w = 10.0
         arc = ring.adjusted(w / 2, w / 2, -w / 2, -w / 2)
-        (self._eye if T.ROBOT else self._ring)(p, ring, arc, w, pct, color)
+        (self._eye if T.ROBOT else self._ring)(p, ring, arc, w, pct, color, self.level is None)
         # number inside the ring
         value = f"{pct:.0f}"
         f, fu = T.num(27, 500), T.num(13, 400)
@@ -246,12 +251,12 @@ class GaugeTile(Animated):
         paint_spark(p, spark, self.trail, color, 100, capacity=self.POINTS)
 
     @staticmethod
-    def _ring(p, ring, arc, w, pct, color):
+    def _ring(p, ring, arc, w, pct, color, limits):
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.setPen(QPen(QColor(1, 7, 26, 170), w))
         p.drawEllipse(arc)
         warn, bad = T.LIMITS["warn"], T.LIMITS["bad"]           # where the limits are, always visible on the empty ring
-        for a, b, c in ((warn, bad, T.WARN), (bad, 100, T.BAD)):
+        for a, b, c in ((warn, bad, T.WARN), (bad, 100, T.BAD)) if limits else ():
             p.setPen(QPen(T.alpha(c, 105), w * 0.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.FlatCap))
             p.drawArc(arc, round((90 - a * 3.6) * 16), round(-(b - a) * 3.6 * 16))
         span = -int(max(1.5, pct) / 100 * 360 * 16)
@@ -264,7 +269,7 @@ class GaugeTile(Animated):
         p.drawArc(arc.adjusted(-2.4, -2.4, 2.4, 2.4), 90 * 16, span)
 
     @staticmethod
-    def _eye(p, ring, arc, w, pct, color):
+    def _eye(p, ring, arc, w, pct, color, limits):
         """Robot style: 36 separate lights around a lens."""
         p.setPen(QPen(T.alpha(color, 90), 1))
         p.setBrush(QColor(1, 7, 26, 150))
@@ -274,7 +279,7 @@ class GaugeTile(Animated):
         for n in range(36):
             at = n / 36 * 100
             part = min(1.0, max(0.0, lit - n)) if n else max(0.35, min(1.0, lit))
-            off = T.alpha(T.BAD, 105) if at >= T.LIMITS["bad"] else T.alpha(T.WARN, 95) if at >= T.LIMITS["warn"] else QColor(90, 150, 255, 38)
+            off = QColor(90, 150, 255, 38) if not limits else T.alpha(T.BAD, 105) if at >= T.LIMITS["bad"] else T.alpha(T.WARN, 95) if at >= T.LIMITS["warn"] else QColor(90, 150, 255, 38)
             start = round((90 - n * 10 - 1.5) * 16)
             p.setPen(QPen(off, w * 0.8, Qt.PenStyle.SolidLine, flat))
             p.drawArc(arc, start, -7 * 16)
@@ -286,7 +291,7 @@ class GaugeTile(Animated):
 
 
 class FlowTile(QWidget):
-    """Disk and network: two speeds, drawn as a solid and a thin line on the same scale."""
+    """Disk and network: two speeds, each with its own graph below it."""
 
     POINTS = 60
 
@@ -328,10 +333,7 @@ class FlowTile(QWidget):
             T.text(p, QRectF(x + 15, pane.top() + 61, half - 16, 18), self.names[i], T.ui(12), T.INK2)
             value, unit = T.split_rate(series[-1])
             T.number(p, x, pane.top() + 58, value, unit, 22)
-        top = max(max(self.a), max(self.b), 256 * T.KB) * 1.15
-        spark = QRectF(left, pane.bottom() - 28, pane.width() - 36, 18)
-        paint_spark(p, spark, self.b, deep, top, fill=False, capacity=self.POINTS)
-        paint_spark(p, spark, self.a, light, top, capacity=self.POINTS)
+            paint_spark(p, QRectF(x, pane.bottom() - 28, half - 10, 18), series, color, flow_top(series), capacity=self.POINTS)
 
 
 class Chip(QWidget):

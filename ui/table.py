@@ -14,6 +14,8 @@ from PySide6.QtCore import (QAbstractItemModel, QFileInfo, QItemSelectionModel, 
 from PySide6.QtGui import QBrush, QColor, QPainter, QPen
 from PySide6.QtWidgets import (QAbstractItemView, QFileIconProvider, QHeaderView, QStyle, QStyledItemDelegate, QTreeView)
 
+from monitor import native
+from monitor.host import MAC
 from monitor.windows import arguments
 from . import theme as T
 from .widgets import AA, AL, paint_orb
@@ -109,7 +111,7 @@ class ItemModel(QAbstractItemModel):
             lines += [why for _, why in dict.fromkeys(item.flags)][:4]
             return "\n".join(line[:400] for line in lines if line) or item.name
         if self.columns[index.column()].paint == "cpu":
-            return f"{item.cpu:.2f}% of the machine"
+            return f"{item.cpu:.2f}% of the processor"
         return None
 
     def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
@@ -218,7 +220,8 @@ class IconCache:
         self.timer = QTimer(view, interval=12, timeout=self._next)
 
     def get(self, path):
-        if ":\\" not in path:                # System, vmmemWSL and others have no file
+        path = native.icon_file(path)
+        if not path:
             return None
         if path not in self.map:
             self.map[path] = None
@@ -265,7 +268,7 @@ class Delegate(QStyledItemDelegate):
         p.save()
         p.setRenderHint(AA)
         self._row(p, r, index.column(), selected, hovered, child, T.KIND_COLOR[item.kind])
-        dim = item.kind == "docker" and item.extra["state"] != "running"
+        dim = item.extra.get("state", "running") != "running"
         ink, ink2 = (T.INK3, T.INK3) if dim else (T.INK, T.INK2)
         cell = r.adjusted(10, 0, -10, 0)
         kind = col.paint
@@ -283,7 +286,7 @@ class Delegate(QStyledItemDelegate):
             state = item.extra["state"]
             good = state == "running" and not item.flags
             paint_orb(p, QPointF(cell.left() + 4, r.center().y()), 4.2, T.GOOD if good else T.WARN,
-                      lit=state not in ("exited", "created", "dead"))
+                      lit=state not in ("exited", "created", "dead", "stopped", "saved"))
             T.text(p, cell.adjusted(16, 0, 0, 0), col.text(item), self.f_txt, ink2)
         else:
             value = col.text(item)
@@ -332,10 +335,10 @@ class Delegate(QStyledItemDelegate):
             chips.append((busy, T.ICE))
         elif not dim:
             for kind in dict.fromkeys(k for k, _ in item.flags):
-                label = {"duplicate": "port clash", "leftover": "leftover", "growing": "growing", "busy": "stuck busy",
+                label = {"duplicate": "port conflict", "leftover": "left over", "growing": "growing", "busy": "constantly busy",
                          "unhealthy": "unhealthy"}[kind]
                 n = sum(k == kind for k, _ in item.flags) if item.children else 1
-                chips.append((f"{n} {label}s" if n > 1 and kind == "leftover" else label,
+                chips.append((f"{n} {label}" if n > 1 and kind == "leftover" else label,
                               T.INK2 if kind == "leftover" else T.WARN))
             if item.extra.get("role") in ("nifi", "nifi-registry"):
                 chips.append(("data service", T.WSL))
@@ -350,7 +353,7 @@ class Delegate(QStyledItemDelegate):
             T.block(p, box, 9)
             T.text(p, box, label, f, T.INK, AL.AlignCenter, elide=False)
             end -= w + 6
-        name, tail = item.name, item.sub
+        name, tail = item.name, item.sub if item.kind != "vm" else ""        # it has a column of its own there
         if child:
             label = item.extra.get("label")
             name, tail = (label, item.sub) if label else (item.sub, arguments(item))
@@ -469,7 +472,7 @@ class ProcessTable(QTreeView):
         super().leaveEvent(e)
 
     def keyPressEvent(self, e):
-        if e.key() == Qt.Key.Key_Delete:
+        if e.key() == Qt.Key.Key_Delete or MAC and e.key() == Qt.Key.Key_Backspace:      # the key called delete on a Mac
             self.wants_stop.emit()
         elif e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             self._toggle(self.currentIndex())

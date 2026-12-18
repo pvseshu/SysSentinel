@@ -1,5 +1,9 @@
-"""Make the app icon (assets/icon.png and assets/icon.ico) from tools/logo.png. Run again only to change it."""
+"""Make the app icon (assets/icon.png and assets/icon.ico) from tools/logo.png. Run again only to change it.
+
+With a folder as argument it writes the pictures for a Mac icon there instead (build_mac.sh does that).
+"""
 import struct
+import sys
 from pathlib import Path
 
 from PySide6.QtCore import QBuffer, QIODevice, QPointF, Qt
@@ -58,6 +62,14 @@ app = QGuiApplication([])
 out = ROOT / "assets"
 out.mkdir(exist_ok=True)
 source = QImage(str(ROOT / "tools" / "logo.png"))
+if len(sys.argv) > 1:
+    folder = Path(sys.argv[1])
+    folder.mkdir(parents=True, exist_ok=True)
+    for points, scale in ((16, 1), (16, 2), (32, 1), (32, 2), (128, 1), (128, 2), (256, 1), (256, 2), (512, 1)):
+        size = points * scale
+        picture = simple(size) if size <= 24 else full(source, size)
+        picture.save(str(folder / f"icon_{points}x{points}{'@2x' if scale == 2 else ''}.png"))
+    sys.exit()
 full(source, 256).save(str(out / "icon.png"))
 sizes = (16, 20, 24, 32, 40, 48, 64, 128, 256)
 blobs = [png(simple(s) if s <= 24 else full(source, s)) for s in sizes]

@@ -1,8 +1,8 @@
 """Colours, type and the glass painting used by every widget.
 
 The look comes from the SysSentinel logo: deep navy, lit by cyan running into electric blue.
-Colour says where something runs: blue is Windows, orange is Ubuntu, aqua is Docker (checked to stay apart for
-colour-blind eyes on this background). Gauges of the whole machine go from the logo's cyan to amber to red as they pass
+Colour says where something runs: blue is this computer, orange is Linux in WSL, aqua is Docker, pink is a virtual machine
+(checked to stay apart for colour-blind eyes on this background). Gauges of the whole machine go from the logo's cyan to amber to red as they pass
 the limits in Settings, and always show the number too. Green only says that something runs or went well.
 """
 from __future__ import annotations
@@ -11,9 +11,13 @@ import math
 import re
 import time
 
+from pathlib import Path
+
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap,
+from PySide6.QtGui import (QBrush, QColor, QFont, QFontDatabase, QFontMetricsF, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap,
                            QRadialGradient)
+
+from monitor.host import MAC, NAME
 
 INK = QColor("#F0F6FF")
 INK2 = QColor("#A6BCE2")
@@ -21,7 +25,7 @@ INK3 = QColor("#7F9ACB")
 BG_TOP, BG_BOTTOM = QColor("#021238"), QColor("#010818")
 SURFACE = QColor("#06173A")
 
-WIN, WSL, DOCKER = QColor("#1F7CFF"), QColor("#EC6A28"), QColor("#00AE8A")
+WIN, WSL, DOCKER, VM = QColor("#1F7CFF"), QColor("#EC6A28"), QColor("#00AE8A"), QColor("#D55CC8")
 CALM = QColor("#1CC4FF")            # a gauge below its limits
 ICE = QColor("#B5E6FF")
 SYSTEM = QColor("#5C77A8")
@@ -29,8 +33,8 @@ GLOW = QColor("#0050E0")
 FREE = QColor(255, 255, 255, 16)
 GOOD, WARN, BAD = QColor("#3CC26B"), QColor("#F2B23A"), QColor("#F0595B")
 
-KIND_COLOR = {"win": WIN, "wsl": WSL, "docker": DOCKER}
-KIND_NAME = {"win": "Windows", "wsl": "Ubuntu", "docker": "Docker"}
+KIND_COLOR = {"win": WIN, "wsl": WSL, "docker": DOCKER, "vm": VM}
+KIND_NAME = {"win": NAME, "wsl": "Linux", "docker": "Docker", "vm": "Virtual machine"}      # wsl gets its real name when it is known
 # History lines: the first item of each source keeps its source colour, the others take these.
 EXTRA_SERIES = [QColor(c) for c in ("#D28E05", "#E24D8B", "#9887EF", "#EB6263", "#0AAC23")]
 
@@ -38,42 +42,55 @@ GB, MB, KB = 1 << 30, 1 << 20, 1 << 10
 
 
 class Icon:
-    """Segoe Fluent Icons code points."""
+    """Code points of Segoe Fluent Icons. assets/icons.ttf has free icons with the same numbers, for the Mac."""
     OVERVIEW, WINDOWS, TERMINAL, DOCKER, HISTORY = "", "", "", "", ""
     SETTINGS, PAUSE, PLAY, SEARCH, STOP, RESTART = "", "", "", "", "", ""
     SLOW, WARNING, SHIELD, LOCK, INFO, POWER = "", "", "", "", "", ""
     RIGHT, DOWN, CHECK, CLOSE, APP, FLAG = "", "", "", "", "", ""
-    ROBOT, GLASS = "\uE99A", "\uE790"
+    SPACE, FOLDER = "\uEDA2", "\uE838"
+    ROBOT, GLASS, MACHINE = "\uE99A", "\uE790", "\uE977"
     SYSTEM, PANEL, BUSY = "", "", ""
     CLOCK, COPY, GROWTH, NORMAL = "", "", "", ""
 
 
 # ---------------------------------------------------------------- type
 
+_TEXT = [".AppleSystemUIFont", "Helvetica Neue"] if MAC else ["Segoe UI Variable Text", "Segoe UI"]
+_TITLE = _TEXT if MAC else ["Segoe UI Variable Display", "Segoe UI"]
+_NUMBERS = ["DIN Alternate", "Helvetica Neue"] if MAC else ["Bahnschrift", "Segoe UI"]
+_ICONS = ["SysSentinel Icons"] if MAC else ["Segoe Fluent Icons", "Segoe MDL2 Assets"]
+
+
+def load_fonts(folder):
+    """Once, after the application object exists."""
+    if MAC:
+        QFontDatabase.addApplicationFont(str(Path(folder) / "icons.ttf"))
+
+
 def ui(px, weight=400):
-    f = QFont(["Segoe UI Variable Text", "Segoe UI"])
+    f = QFont(_TEXT)
     f.setPixelSize(px)
     f.setWeight(QFont.Weight(weight))
     return f
 
 
 def title(px, weight=600):
-    f = QFont(["Segoe UI Variable Display", "Segoe UI"])
+    f = QFont(_TITLE)
     f.setPixelSize(px)
     f.setWeight(QFont.Weight(weight))
     return f
 
 
 def num(px, weight=400):
-    """Numerals: Bahnschrift, the DIN road-sign face, reads like an instrument."""
-    f = QFont(["Bahnschrift", "Segoe UI"])
+    """Numerals in the DIN road-sign face, which reads like an instrument."""
+    f = QFont(_NUMBERS)
     f.setPixelSize(px)
     f.setWeight(QFont.Weight(weight))
     return f
 
 
 def icon_font(px):
-    f = QFont(["Segoe Fluent Icons", "Segoe MDL2 Assets"])
+    f = QFont(_ICONS)
     f.setPixelSize(px)
     return f
 
@@ -105,6 +122,11 @@ def grade(value, limits, normal=CALM):
 
 def level_color(pct):
     return grade(pct, (LIMITS["warn"], LIMITS["bad"]))
+
+
+def memory_color(pct, level=None):
+    """level: what the system itself says (0, 1 or 2), which counts more than the percentage. Only a Mac has one."""
+    return level_color(pct) if level is None else (CALM, WARN, BAD)[level]
 
 
 def item_color(item, what, normal=INK):
@@ -486,3 +508,5 @@ QCheckBox::indicator:checked { background: qlineargradient(x1:0,y1:0,x2:0,y2:1, 
     border: 1px solid #A5EBFF; }
 QCheckBox:focus { color: #A5EBFF; }
 """
+if MAC:
+    QSS = QSS.replace("'Segoe UI Variable Text', 'Segoe UI'", "'.AppleSystemUIFont', 'Helvetica Neue'").replace("Bahnschrift", "'DIN Alternate'")

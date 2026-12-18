@@ -11,15 +11,20 @@ from datetime import datetime
 
 import psutil
 
-from . import native
+from . import native, vms
+from .host import MAC, NAME, SYSTEM
 from .config import folder
 from .shell import CommandError, run
 from .windows import own_pids
-from .wsl import DISTRO
 
 PROTECTED = {
     "system", "registry", "smss", "csrss", "wininit", "winlogon", "services", "lsass", "svchost", "msmpeng", "dwm",
     "memory compression", "secure system", "lsaiso", "fontdrvhost", "system idle process",
+}
+MAC_PROTECTED = {
+    "kernel_task", "launchd", "windowserver", "loginwindow", "logd", "opendirectoryd", "configd", "securityd", "secd", "trustd", "tccd",
+    "cfprefsd", "distnoted", "notifyd", "powerd", "diskarbitrationd", "coreaudiod", "bluetoothd", "hidd", "syspolicyd", "lsd", "coreservicesd",
+    "usereventagent", "launchservicesd", "runningboardd", "fseventsd", "endpointsecurityd", "systemstats", "watchdogd",
 }
 LINUX_PROTECTED = re.compile(r"^(init|systemd.*|\(sd-pam\)|dbus-daemon|docker-desktop.*|relay.*|sessionleader|"
                              r"plan9|login|agetty|polkitd)$", re.I)
@@ -33,13 +38,14 @@ DATA_SERVICES = [
     (re.compile(r"postgres|qdrant|mysql|mariadb|mongo|redis|elastic", re.I),
      "Stopping it disconnects every program that uses this database."),
 ]
-HOST_SERVICES = re.compile(r"^(com\.docker\.|docker desktop|wslservice|wslhost|wslrelay|wsl\b)", re.I)
+HOST_SERVICES = re.compile(r"^(com\.docker\.|docker desktop|docker$|wslservice|wslhost|wslrelay|wsl\b)", re.I)
 
-NORMAL, BELOW_NORMAL, IDLE = (psutil.NORMAL_PRIORITY_CLASS, psutil.BELOW_NORMAL_PRIORITY_CLASS,
-                              psutil.IDLE_PRIORITY_CLASS)
+NORMAL, BELOW_NORMAL, IDLE = (0, 10, 19) if MAC else (psutil.NORMAL_PRIORITY_CLASS, psutil.BELOW_NORMAL_PRIORITY_CLASS,
+                                                      psutil.IDLE_PRIORITY_CLASS)
 PRIORITY = {"normal": (NORMAL, "normal"), "slow": (BELOW_NORMAL, "below normal"), "slowest": (IDLE, "lowest")}
-ALLOWED = {"win": {"stop", "slow", "slowest", "normal"}, "wsl": {"stop", "slow"},
-           "docker": {"stop", "start", "restart"}}
+# A Mac and Linux let nobody but root raise a priority again.
+ALLOWED = {"win": {"stop", "slow", "slowest"} if MAC else {"stop", "slow", "slowest", "normal"}, "wsl": {"stop", "slow"},
+           "docker": {"stop", "start", "restart"}, "vm": {"stop", "suspend", "poweroff", "start"}}
 
 
 def _exe(item):
@@ -53,6 +59,8 @@ def _stem(name):
 
 def _core(name):
     stem = _stem(name)
+    if MAC:
+        return stem in MAC_PROTECTED
     return stem in PROTECTED or stem.startswith("vmmem")
 
 
@@ -63,21 +71,27 @@ def members(item):
 
 def data_service(item):
     """What breaks if this stops, or an empty string if it is not a data service."""
+    if item.kind == "win" and HOST_SERVICES.match(_exe(item)):
+        return "Docker depends on this. All containers and their databases stop." if MAC else \
+            "Docker or WSL depends on this. All containers and their databases, and Linux, can stop."
     return next((effect for pattern, effect in DATA_SERVICES if pattern.search(item.name)), "")
 
 
 def protected_reason(item):
     """Why this row can never be stopped, or an empty string."""
     if item.kind == "win":
-        if _stem(_exe(item)).startswith("vmmem"):
-            return "This is the WSL virtual machine. Use the Ubuntu and Docker tabs to act on what runs inside it."
+        stem = _stem(_exe(item))
+        if stem in ("vmmem", "vmmemwsl"):
+            return "This is the WSL virtual machine. Use the Linux and Docker screens to act on what runs inside it."
+        if stem.startswith("vmmem"):
+            return "This is the memory of a virtual machine. Shut down that machine instead."
         if _core(_exe(item)):
-            return "Windows needs this process to run, so it can't be stopped here."
+            return f"{SYSTEM} needs this process to run, so it cannot be stopped here."
         own = own_pids()
         if all(p.pid in own for p in members(item)):
-            return "This is SysSentinel itself."
+            return "This is SysSentinel itself, so it cannot be stopped here."
     elif item.kind == "wsl" and (item.pid <= 2 or LINUX_PROTECTED.match(item.extra.get("comm") or item.name)):
-        return "Ubuntu needs this process to run, so it can't be stopped here."
+        return f"{item.extra.get('distro', 'Linux')} needs this process to run, so it cannot be stopped here."
     return ""
 
 
@@ -85,52 +99,65 @@ def denied_reason(item):
     """Why the current user may not control this row, or an empty string."""
     if item.kind == "win" and not any(native.can_control(p.pid) for p in members(item)):
         if native.is_admin():
-            return "Windows does not allow this, even for an administrator."
-        return "Needs administrator rights. Use “Run as administrator” in the side bar."
+            return f"{SYSTEM} does not allow this, even for an administrator."
+        if MAC:
+            return "This belongs to macOS or to another user, so it cannot be stopped here."
+        return "This requires administrator rights. Use “Run as administrator” in the side bar."
     if item.kind == "wsl":
         me = item.extra.get("default_user", "")
         if me and me != "root" and item.user != me:
-            return f"This process belongs to {item.user}. This app acts as {me} inside Ubuntu."
+            return f"This process belongs to {item.user}. This app acts as {me} inside {item.extra.get('distro', 'Linux')}."
     return ""
 
 
 def needs_double_confirm(item):
-    return item.kind == "win" and _stem(_exe(item)) == "explorer"
+    return not MAC and item.kind == "win" and _stem(_exe(item)) == "explorer"
 
 
 def consequences(item, action):
     """Plain sentences for the confirm dialog."""
+    if item.kind == "vm":
+        lines = [{"stop": "The machine receives a shutdown request, as if its power button were pressed.",
+                  "suspend": "Its current state is saved to disk and its memory is released. It continues from the same point when you start it again.",
+                  "poweroff": "It is turned off immediately, without closing anything inside.",
+                  "start": "It starts in its own window."}[action]]
+        if action == "stop" and item.extra["tool"] == "Hyper-V":
+            lines.append("Programs with unsaved work have five minutes to close. After that it shuts down anyway.")
+        return lines
     if item.kind == "docker":
         return [{"stop": "The container stops. Its data is kept, and you can start it again here.",
-                 "restart": "The container stops and starts again. Everything connected to it is cut off for a moment.",
+                 "restart": "The container restarts. Everything connected to it is briefly disconnected.",
                  "start": "The container starts with the settings it was created with."}[action]]
     if action == "stop" and item.kind == "wsl":
-        return ["The process is asked to finish. If it is still running after 5 seconds, it is ended by force."]
+        return ["The process is asked to close. If it is still running after 5 seconds, it is ended by force."]
     if action == "stop":
         n = len(members(item))
-        lines = ["It closes right away. Unsaved work is lost." if n == 1
-                 else f"All {n} processes close right away. Unsaved work is lost."]
-        if HOST_SERVICES.match(_exe(item)):
-            lines.append("Docker or WSL depends on this. Your containers and Ubuntu may stop too.")
+        lines = ["It closes immediately. Unsaved work is lost." if n == 1
+                 else f"All {n} processes close immediately. Unsaved work is lost."]
+        if vms.HOSTS.fullmatch(_exe(item)):
+            lines.append("This is a virtual machine. Stopping it here turns it off without a proper shutdown. "
+                         "Use the Virtual machines screen to shut it down safely.")
         if needs_double_confirm(item):
             lines.append("The taskbar, the desktop and open folders disappear until Explorer starts again.")
         return lines
     if action == "normal":
-        return ["It gets its normal share of the processor again."]
-    return ["It keeps running, but gives way when other programs need the processor.",
-            "Linux does not let you raise it again without root. Restarting the process resets it."
-            if item.kind == "wsl" else "You can set it back to normal here at any time."]
+        return ["Its normal priority is restored."]
+    return ["It keeps running, but other programs get the processor first.",
+            f"{'macOS' if item.kind == 'win' else 'Linux'} does not allow raising it again without root rights. Restarting the process restores it."
+            if item.kind == "wsl" or MAC else "You can restore its normal priority here at any time."]
 
 
 def describe(item):
     if item.kind == "docker":
         return f"Docker: {item.name}"
     if item.kind == "wsl":
-        return f"{DISTRO}: {item.name} (PID {item.pid})"
+        return f"{item.extra.get('distro', 'Linux')}: {item.name} (PID {item.pid})"
+    if item.kind == "vm":
+        return f"{item.extra['tool']}: {item.name}"
     procs = members(item)
     pids = f"PID {procs[0].pid}" if len(procs) == 1 else f"{len(procs)} processes"
     label = item.extra.get("label")
-    return f"Windows: {_exe(item)}{', ' + label if label else ''} ({pids})"
+    return f"{NAME}: {_exe(item)}{', ' + label if label else ''} ({pids})"
 
 
 def log(action, target, result):
@@ -143,10 +170,10 @@ def log(action, target, result):
         pass
 
 
-# ------------------------------------------------------------------ Windows
+# ------------------------------------------------------------------ programs of this computer
 
 def _verified(items):
-    """psutil handles for rows that are allowed and still the same process (Windows reuses PIDs)."""
+    """psutil handles for rows that are allowed and still the same process (PIDs are reused)."""
     own, ok, skipped = own_pids(), [], 0
     for it in items:
         if it.pid in own or _core(_exe(it)):
@@ -184,7 +211,8 @@ def stop_windows(item, grace=5.0):
     _, alive = psutil.wait_procs(alive, timeout=2)
     left, total = len(alive) + len(denied) + skipped, len(procs) + skipped
     if left:
-        return False, f"{left} of {total} could not be stopped. They are protected, or need administrator rights."
+        return False, f"{left} of {total} could not be stopped. They are protected or belong to another user." if MAC else \
+            f"{left} of {total} could not be stopped. They are protected or require administrator rights."
     return True, "Stopped." if total == 1 else f"Stopped {total} processes."
 
 
@@ -206,20 +234,20 @@ def set_priority(item, action):
     return True, f"Priority is now {label}."
 
 
-# ------------------------------------------------------------------ Ubuntu
+# ------------------------------------------------------------------ Linux in WSL
 
 # True only while the PID still belongs to the process the user saw (same start time).
 _GUARD = ('same() { s=$(sed "s/.*) //" /proc/$1/stat 2>/dev/null) && [ -n "$s" ] || return 1; '
           'set -- $s; [ "${20}" = "$START" ] && [ "$1" != Z ]; }\n')
 
 
-def _wsl_sh(script):
-    return run(["wsl.exe", "-d", DISTRO, "--exec", "sh", "-s"], stdin=script, timeout=15).strip()
+def _wsl_sh(item, script):
+    return run(["wsl.exe", "-d", item.extra["distro"], "--exec", "sh", "-s"], stdin=script, timeout=15).strip()
 
 
 def stop_wsl(item):
     pid, start = int(item.pid), int(item.extra["start"])
-    out = _wsl_sh(f"START={start}\n{_GUARD}" + f"""
+    out = _wsl_sh(item, f"START={start}\n{_GUARD}" + f"""
 same {pid} || {{ echo GONE; exit 0; }}
 kill {pid} 2>/dev/null || {{ echo DENIED; exit 0; }}
 i=0; while [ $i -lt 25 ]; do same {pid} || {{ echo STOPPED; exit 0; }}; sleep 0.2; i=$((i+1)); done
@@ -227,16 +255,16 @@ kill -9 {pid} 2>/dev/null; sleep 0.5
 same {pid} && echo ALIVE || echo FORCED
 """)
     return {"GONE": (True, "It had already stopped."), "STOPPED": (True, "Stopped."),
-            "FORCED": (True, "It did not answer, so it was ended by force."),
-            "DENIED": (False, "Ubuntu did not allow it.")}.get(out, (False, "It is still running."))
+            "FORCED": (True, "It did not respond, so it was ended by force."),
+            "DENIED": (False, "Linux did not allow it.")}.get(out, (False, "It is still running."))
 
 
 def slow_wsl(item):
     pid, start = int(item.pid), int(item.extra["start"])
-    out = _wsl_sh(f"START={start}\n{_GUARD}same {pid} || {{ echo GONE; exit 0; }}\n"
+    out = _wsl_sh(item, f"START={start}\n{_GUARD}same {pid} || {{ echo GONE; exit 0; }}\n"
                   f"renice -n 10 -p {pid} >/dev/null 2>&1 && echo OK || echo DENIED\n")
     return {"OK": (True, "It now runs at low priority."),
-            "GONE": (False, "It has already stopped.")}.get(out, (False, "Ubuntu did not allow it."))
+            "GONE": (False, "It has already stopped.")}.get(out, (False, "Linux did not allow it."))
 
 
 # ------------------------------------------------------------------ entry points
@@ -253,6 +281,8 @@ def perform(item, action):
         elif item.kind == "docker":
             run(["docker", action, item.name], timeout=90)
             ok, msg = True, {"stop": "Stopped.", "start": "Started.", "restart": "Restarted."}[action]
+        elif item.kind == "vm":
+            ok, msg = vms.control(item, action)
         elif item.kind == "wsl":
             ok, msg = stop_wsl(item) if action == "stop" else slow_wsl(item)
         else:

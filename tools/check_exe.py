@@ -1,7 +1,7 @@
 """Opens the built program for about 10 seconds, then closes it: start time, memory, exit code, nothing left over."""
-import os; os.environ['SYSSENTINEL_NAME']='SysSentinelCheck'
+import os,tempfile; os.environ['SYSSENTINEL_NAME']='SysSentinelCheck'; DATA=os.environ['SYSSENTINEL_DATA']=tempfile.mkdtemp()      # never the settings of the owner
 import subprocess,time,ctypes,psutil,pathlib,sys
-sys.path.insert(0,str(pathlib.Path(__file__).resolve().parent.parent)); from monitor import single
+sys.path.insert(0,str(pathlib.Path(__file__).resolve().parent.parent)); from monitor import single_win as single
 from ctypes import wintypes as W
 u=ctypes.windll.user32; t=time.perf_counter(); p=subprocess.Popen([str(pathlib.Path(__file__).resolve().parent.parent/'dist'/'SysSentinel.exe')])
 def tree(): 

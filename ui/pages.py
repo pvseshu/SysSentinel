@@ -1,4 +1,4 @@
-"""Windows, Ubuntu and Docker pages: a live table with an inspector beside it."""
+"""The pages for this computer, Linux, Docker and virtual machines: a live table with an inspector beside it."""
 from __future__ import annotations
 
 from collections import deque
@@ -8,6 +8,7 @@ from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QMenu, QSizePolicy, QVBoxLayout, QWidget
 
 from monitor import actions
+from monitor.host import MAC, NAME
 from . import theme as T
 from .dialogs import GlassDialog
 from .overview import FLAG_TITLE
@@ -16,10 +17,11 @@ from .widgets import AA, AL, Chip, GlassButton, GlassCard, Label, SearchBox, col
 
 PRIORITY_WORDS = {4: "Lowest", 6: "Below normal", 8: "Normal", 10: "Above normal", 13: "High", 24: "Real time"}
 
-cpu_col = Column("CPU", 118, lambda i: T.fmt_pct(i.cpu), lambda i: i.cpu, "cpu", tip="Share of the whole machine, like Task Manager")
+cpu_col = Column("CPU", 118, lambda i: T.fmt_pct(i.cpu), lambda i: i.cpu, "cpu", tip="Share of the whole computer" + ("" if MAC else ", like Task Manager"))
 mem_col = Column("Memory", 138, lambda i: T.fmt_bytes(i.mem), lambda i: i.mem, "mem",
-                 tip="Private working set: memory only this program uses, like Task Manager")
-_io_tip = "Everything the program reads and writes, including network and pipes"
+                 tip="Memory this program uses, like Activity Monitor" if MAC else
+                 "Private working set: memory only this program uses, like Task Manager")
+_io_tip = "Disk. Only available for your own programs." if MAC else "Everything the program reads and writes, including network and pipes"
 
 WIN_COLUMNS = [
     Column("App", 250, lambda i: i.name, lambda i: i.name.lower(), "name", ascending=True),
@@ -35,8 +37,8 @@ WSL_COLUMNS = [
     Column("PID", 76, lambda i: str(i.pid), lambda i: i.pid, "num", ascending=True, drop=1),
     cpu_col,
     Column("Memory", 138, lambda i: T.fmt_bytes(i.mem), lambda i: i.mem, "mem", tip="Resident memory (RSS)"),
-    Column("Read", 86, lambda i: T.fmt_rate(i.rd), lambda i: i.rd, "num", tip="Disk. Known only for your own processes.", drop=2),
-    Column("Write", 86, lambda i: T.fmt_rate(i.wr), lambda i: i.wr, "num", tip="Disk. Known only for your own processes.", drop=2),
+    Column("Read", 86, lambda i: T.fmt_rate(i.rd), lambda i: i.rd, "num", tip="Disk. Only available for your own processes.", drop=2),
+    Column("Write", 86, lambda i: T.fmt_rate(i.wr), lambda i: i.wr, "num", tip="Disk. Only available for your own processes.", drop=2),
     Column("Running for", 104, lambda i: T.fmt_age(i.started), lambda i: -i.started, "num"),
     Column("User", 110, lambda i: i.user, lambda i: i.user.lower(), left=True, ascending=True, drop=3),
 ]
@@ -57,6 +59,20 @@ DOCKER_COLUMNS = [
     Column("Net out", 80, lambda i: _total(i.extra["net_out"]), lambda i: i.extra["net_out"], "num", tip="Since the container started", drop=1),
     Column("Disk read", 86, lambda i: _total(i.rd), lambda i: i.rd, "num", tip="Since the container started", drop=1),
     Column("Disk write", 88, lambda i: _total(i.wr), lambda i: i.wr, "num", tip="Since the container started", drop=1),
+]
+
+
+VM_COLUMNS = [
+    Column("Virtual machine", 225, lambda i: i.name, lambda i: i.name.lower(), "name", ascending=True),
+    Column("Software", 88, lambda i: i.extra["tool"], lambda i: i.extra["tool"], left=True, ascending=True),
+    Column("Status", 98, lambda i: i.extra["status"], lambda i: (i.extra["state"] != "running", i.extra["status"]), "state", left=True,
+           ascending=True),
+    cpu_col,
+    Column("Memory", 138, lambda i: T.fmt_bytes(i.mem) if i.mem else "–", lambda i: (i.extra["state"] == "running", i.mem), "mem",
+           tip="Memory it currently uses on this computer"),
+    Column("Assigned", 90, lambda i: _total(i.extra["given"]), lambda i: i.extra["given"], "num", tip="Memory assigned to it in its settings", drop=1),
+    Column("Cores", 66, lambda i: str(i.extra["cores"] or "–"), lambda i: i.extra["cores"], "num", tip="Processor cores assigned to it", drop=2),
+    Column("Running for", 104, lambda i: T.fmt_age(i.started) if i.started else "–", lambda i: -i.started, "num", drop=1),
 ]
 
 
@@ -82,7 +98,7 @@ class _Head(QWidget):
         if self.pixmap:
             p.drawPixmap(QPointF(0, 5), self.pixmap)
         else:
-            paint_orb(p, QPointF(11, 15), 8, T.KIND_COLOR[i.kind], lit=i.kind != "docker" or i.extra["state"] == "running")
+            paint_orb(p, QPointF(11, 15), 8, T.KIND_COLOR[i.kind], lit=i.extra.get("state", "running") == "running")
         T.text(p, QRectF(32, 0, w - 32, 24), i.extra.get("label") or i.name, T.title(17, 600))
         T.text(p, QRectF(32, 24, w - 32, 18), (i.name if i.extra.get("label") else i.sub) or T.KIND_NAME[i.kind], T.ui(12), T.INK2)
         color = T.KIND_COLOR[i.kind]
@@ -148,7 +164,8 @@ class Inspector(GlassCard):
         self.setFixedWidth(320)
         self.empty = Label({"win": "Select an app to see its details, slow it down or stop it.",
                             "wsl": "Select a process to see its details, slow it down or stop it.",
-                            "docker": "Select a container to see its details, or to stop, start or restart it."}[kind],
+                            "docker": "Select a container to see its details, or to stop, start or restart it.",
+                            "vm": "Select a virtual machine to see its details, or to start, save or shut it down."}[kind],
                            T.ui(13), T.INK2, wrap=True)
         self.empty.setAlignment(AL.AlignCenter)
         self.head, self.facts = _Head(), Facts()
@@ -159,9 +176,11 @@ class Inspector(GlassCard):
         if kind == "docker":
             specs = [("stop", "Stop", I.STOP, "danger"), ("restart", "Restart", I.RESTART, "plain"),
                      ("start", "Start", I.PLAY, "primary")]
+        elif kind == "vm":
+            specs = [("stop", "Shut down", I.POWER, "danger"), ("suspend", "Save", I.PAUSE, "plain"), ("start", "Start", I.PLAY, "primary")]
         else:
             specs = [("stop", "Stop", I.STOP, "danger"), ("slow", "Slow down", I.SLOW, "plain"),
-                     ("normal", "Back to normal", I.NORMAL, "plain")]
+                     ("normal", "Restore priority", I.NORMAL, "plain")]
         for name, label, icon, tone in specs:
             b = GlassButton(label, icon, tone, height=38)
             b.clicked.connect(lambda _=False, a=name: self.act.emit(self.item, a))
@@ -199,12 +218,16 @@ class Inspector(GlassCard):
             b["stop"].setVisible(on)
             b["restart"].setVisible(on)
             b["start"].setVisible(not on)
+        elif item.kind == "vm":
+            b["stop"].setVisible(state == "running")
+            b["suspend"].setVisible(state == "running")
+            b["start"].setVisible(state != "running")
         else:
-            slowed = item.priority < 8 if item.kind == "win" else item.priority >= 10
+            slowed = item.priority < 8 if item.kind == "win" and not MAC else item.priority >= 10
             b["slow"].setVisible(not slowed)
-            b["normal"].setVisible(slowed and item.kind == "win")
+            b["normal"].setVisible(slowed and item.kind == "win" and not MAC)
             b["stop"].set_label("Stop" if item.count == 1 else f"Stop all {item.count}")
-            if item.kind == "wsl" and slowed and not why:
+            if (item.kind == "wsl" or MAC) and slowed and not why:
                 why = "Already running at low priority."
         for x in b.values():
             x.setEnabled(not locked and not busy and not actions.denied_reason(item))
@@ -228,7 +251,7 @@ class DetailDialog(GlassDialog):
         self.choice = None                  # the action picked, or "table"
         self.view = _Bare(kind)
         self.view.setFixedWidth(self.WIDTH - 40)
-        self.view.empty.setText("This has stopped. Nothing is left to do.")
+        self.view.empty.setText("This item has already stopped.")
         self.view.act.connect(lambda _, action: self._pick(action))
         self.box.setContentsMargins(20, 18, 20, 36)
         self.box.setSpacing(0)
@@ -254,9 +277,14 @@ class DetailDialog(GlassDialog):
 
 
 def facts(i):
-    out = []
+    out, e = [], i.extra
+    if i.kind == "vm":
+        out += [("Status", e["status"]), ("Software", e["tool"])]
+        out += [(label, value) for label, value in (("System", e["os"]), ("Assigned", T.fmt_bytes(e["given"]) if e["given"] else ""),
+                                                    ("Cores", str(e["cores"] or "")), ("Running for", T.fmt_age(i.started) if i.started else ""),
+                                                    ("PID", str(i.pid or "")), ("File", i.path)) if value]
+        return out
     if i.kind == "docker":
-        e = i.extra
         out += [("Status", e["status"]), ("Image", i.sub)]
         if e["project"]:
             out.append(("Project", e["project"]))
@@ -274,9 +302,11 @@ def facts(i):
     else:
         out.append(("PID", str(i.pid)))
     if i.kind == "win" and i.count == 1 and "parent" in i.extra:
-        out.append(("Started by", i.extra["parent"] or "A program that has closed"))
+        out.append(("Started by", i.extra["parent"] or "A program that is no longer running"))
     out += [("User", i.user or "Unknown"), ("Running for", T.fmt_age(i.started)), ("Threads", f"{i.threads:,}")]
-    if i.kind == "win":
+    if i.kind == "wsl":
+        out.insert(0, ("Inside", e.get("distro", "Linux")))
+    if i.kind == "win" and not MAC:
         out.append(("Priority", PRIORITY_WORDS.get(i.priority, str(i.priority))))
     elif i.priority:
         out.append(("Nice value", f"{i.priority:+d}"))
@@ -292,8 +322,9 @@ def facts(i):
 class ProcessPage(QWidget):
     act = Signal(object, str)
 
-    SETUP = {"win": ("Windows", WIN_COLUMNS, "Search name, PID or command"),
-             "wsl": ("Ubuntu WSL", WSL_COLUMNS, "Search name, PID or command"),
+    SETUP = {"win": (NAME, WIN_COLUMNS, "Search name, PID or command"),
+             "vm": ("Virtual machines", VM_COLUMNS, "Search machines"),
+             "wsl": ("Linux in WSL", WSL_COLUMNS, "Search name, PID or command"),
              "docker": ("Docker", DOCKER_COLUMNS, "Search name, image or project")}
 
     def __init__(self, kind, settings, parent=None):
@@ -369,7 +400,7 @@ class ProcessPage(QWidget):
                 continue
             if self.heavy.isChecked() and i.mem < self.settings["heavy_mem_gb"] * T.GB and i.cpu < self.settings["heavy_cpu"]:
                 continue
-            if q and not any(q in f"{m.name} {m.sub} {m.pid} {m.cmd} {m.extra.get('project', '')} {m.extra.get('exe', '')}".lower()
+            if q and not any(q in f"{m.name} {m.sub} {m.pid} {m.cmd} {m.extra.get('project', '')} {m.extra.get('exe', '')} {m.extra.get('distro', '')}".lower()
                              for m in (i, *i.children)):
                 continue
             out.append(i)
@@ -385,7 +416,7 @@ class ProcessPage(QWidget):
         self.table.setVisible(not empty)
         if empty:
             searching = self.search.text() or self.heavy.isChecked() or self.flagged.isChecked()
-            self.note.setText("Nothing matches. Clear the search or the filters to see everything."
+            self.note.setText("No matches. Clear the search or the filters to see everything."
                               if self.items and searching else self.message or "Nothing is running here.")
         if self.wanted and self.table.select_key(self.wanted):
             self.wanted = None
@@ -451,6 +482,10 @@ class ProcessPage(QWidget):
             a = menu.addAction("Slow down to the lowest priority")
             a.setEnabled(self.inspector.buttons["stop"].isEnabled())
             a.triggered.connect(lambda: self.act.emit(item, "slowest"))
+        if item.kind == "vm" and item.extra["state"] in ("running", "paused"):
+            a = menu.addAction("Turn off without shutting down")
+            a.setEnabled(self.inspector.buttons["stop"].isEnabled())
+            a.triggered.connect(lambda: self.act.emit(item, "poweroff"))
         menu.addSeparator()
         menu.addAction("Copy name").triggered.connect(lambda: QApplication.clipboard().setText(item.extra.get("exe") or item.name))
         if item.cmd:

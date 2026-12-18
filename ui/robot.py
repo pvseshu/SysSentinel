@@ -4,7 +4,7 @@ from __future__ import annotations
 import random
 from collections import deque
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QPainter, QPainterPath, QPen, QPolygonF, QRadialGradient
 from PySide6.QtWidgets import QWidget
 
@@ -14,10 +14,12 @@ WORDS = {"Processor": ("Processor is busy", "Processor is overloaded"), "Memory"
          "Disk": ("Disk is busy", "Disk is overloaded")}
 
 
-def verdict(cpu, mem, disk):
+def verdict(cpu, mem, disk, level=None):
     """(0 calm, 1 amber or 2 red, what to say) for the worst of the three."""
     values = {"Processor": cpu, "Memory": mem, "Disk": disk or 0}
     rank = {n: (v >= T.LIMITS["warn"]) + (v >= T.LIMITS["bad"]) for n, v in values.items()}
+    if level is not None:               # the system knows better than the percentage
+        rank["Memory"] = level
     worst = max(values, key=lambda n: (rank[n], values[n]))
     return rank[worst], WORDS[worst][rank[worst] - 1] if rank[worst] else "All systems normal"
 
@@ -39,19 +41,25 @@ class RobotFace(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.values, self.level, self.words = (0.0, 0.0, 0.0), 0, "Waking up…"
+        self.values, self.level, self.words = (0.0, 0.0, 0.0), 0, "Starting…"
+        self.lights = (T.CALM,) * 3
         self.trail = deque([0.0] * self.BARS, maxlen=self.BARS)
-        self.setFixedHeight(178)
+        self.setMinimumHeight(120)
+        self.setMaximumHeight(178)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self._speech, self._beat = None, QTimer(self, interval=90, timeout=self._move_mouth)      # runs only during speech
 
-    def feed(self, cpu, mem, disk):
+    def sizeHint(self):
+        return QSize(184, 178)
+
+    def feed(self, cpu, mem, disk, level=None):
         self.values = cpu, mem, disk or 0
+        self.lights = T.level_color(cpu), T.memory_color(mem, level), T.level_color(disk or 0)
         self.trail.append(cpu)
-        self.level, self.words = verdict(cpu, mem, disk)
+        self.level, self.words = verdict(cpu, mem, disk, level)
         self.setAccessibleName(self.words)
-        self.setToolTip(f"Processor {cpu:.0f}%, memory {mem:.0f}%, disk {disk or 0:.0f}% busy\nClick to hear it")
+        self.setToolTip(f"Processor {cpu:.0f}%, memory {mem:.0f}%, disk {disk or 0:.0f}% busy\nClick for a spoken summary")
         self.update()
 
     def talk(self, on):
@@ -83,12 +91,14 @@ class RobotFace(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         tone = (T.CALM, T.WARN, T.BAD)[self.level]
         p.save()
-        p.translate((self.width() - 184) / 2, 0)
+        scale = (self.height() - 24) / 154              # smaller in a small window
+        p.translate((self.width() - 184 * scale) / 2, 0)
+        p.scale(scale, scale)
         self._head(p, tone)
         self._visor(p, tone)
         self._mouth(p, tone)
         p.restore()
-        T.text(p, QRectF(0, 154, self.width(), 20), self.words, T.ui(12, 600), T.INK if not self.level else tone,
+        T.text(p, QRectF(0, self.height() - 24, self.width(), 20), self.words, T.ui(12, 600), T.INK if not self.level else tone,
                Qt.AlignmentFlag.AlignCenter)
         if self.hasFocus():
             p.setPen(QPen(QColor("#A5EBFF"), 1.4))
@@ -124,10 +134,10 @@ class RobotFace(QWidget):
         p.setPen(QPen(QColor(1, 8, 28, 150), 1.2))                                  # seams of the jaw
         p.drawLine(QPointF(17, 94), QPointF(52, 100))
         p.drawLine(QPointF(167, 94), QPointF(132, 100))
-        for n, v in enumerate(self.values):                                         # one light per reading
+        for n, light in enumerate(self.lights):                                       # one light per reading
             box = QRectF(72 + n * 15, 30, 10, 4)
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(T.level_color(v))
+            p.setBrush(light)
             p.drawRect(box)
         for x, y in ((28, 46), (156, 46), (44, 116), (140, 116)):
             T.rivet(p, x, y)

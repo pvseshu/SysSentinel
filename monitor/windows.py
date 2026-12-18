@@ -1,9 +1,9 @@
-"""Windows processes: one fast sweep, grouped by app, with flags."""
+"""The programs of this computer, Windows or Mac: one fast sweep, grouped by app, with flags."""
 from __future__ import annotations
 
 import os
 import re
-import socket
+import subprocess
 import time
 from collections import defaultdict, deque
 from functools import lru_cache
@@ -12,22 +12,20 @@ import psutil
 
 from . import native
 from .busy import BusyTracker
+from .host import MAC
 from .model import Item
 
 NCPU = psutil.cpu_count() or 1
 GB = 1 << 30
 MB = 1 << 20
 
-# Network adapters whose traffic is already counted by the real card underneath.
-_VIRTUAL_NICS = ("vethernet", "loopback", "tailscale", "wireguard", "openvpn", "zerotier", "docker")
 # Programs people start by hand and forget. Only these can be called leftovers.
-_RUNTIMES = {"python.exe", "pythonw.exe", "node.exe", "java.exe", "javaw.exe", "ruby.exe", "php.exe", "deno.exe",
-             "bun.exe"}
-_SHELLS = {"cmd.exe", "powershell.exe", "pwsh.exe", "bash.exe"}
+_RUNTIMES = re.compile(r"(pythonw?[\d.]*|node|javaw?|ruby|php|deno|bun)(\.exe)?", re.I)
+_SHELLS = re.compile(r"-?(cmd|powershell|pwsh|bash|zsh|sh|fish)(\.exe)?", re.I)
 # Docker Desktop and WSL forward the same port on purpose.
 _RELAYS = {"wslrelay.exe", "com.docker.backend.exe", "wslhost.exe", "vpnkit.exe"}
 # WSL is judged by what runs inside it, and Windows itself cannot be stopped.
-_NEVER_BUSY = {"vmmem", "vmmemwsl", "system", "memory compression", "registry"}
+_NEVER_BUSY = {"vmmem", "vmmemwsl", "system", "memory compression", "registry", "kernel_task"}
 LEFTOVER_AGE = 2 * 86400
 STDIN_PYTHON_AGE = 3600
 IDLE_CPU_SHARE = 0.002      # under 0.2% of one core, averaged over its whole life
@@ -35,7 +33,10 @@ IDLE_CPU_SHARE = 0.002      # under 0.2% of one core, averaged over its whole li
 
 class Snapshot:
     __slots__ = ("ts", "cpu", "cores", "mem_total", "mem_used", "mem_free", "disk_r", "disk_w", "disk_busy", "net_rx", "net_tx",
-                 "groups", "apps_mem", "vmmem", "compressed", "procs", "threads", "took_ms")
+                 "groups", "apps_mem", "vmmem", "vms_mem", "compressed", "procs", "threads", "took_ms", "mem_level", "asked")
+
+    def __init__(self):
+        self.mem_level, self.asked = None, 0
 
 
 class GrowthTracker:
@@ -87,7 +88,7 @@ def arguments(item):
 
 def what_runs(item):
     """'vite.js in cryptobot_web' instead of 'node.exe': the script behind an interpreter, or an empty string."""
-    if item.name.lower() not in _RUNTIMES:
+    if not _RUNTIMES.fullmatch(item.name):
         return ""
     if arguments(item).strip() == "-":
         return "script typed into a terminal"
@@ -144,13 +145,13 @@ def port_conflicts(listeners, parents):
 
 def leftover_reason(name, cmd, age, cpu_seconds):
     """Why this looks like a forgotten process, or an empty string."""
-    if name.lower() not in _RUNTIMES | _SHELLS or age <= 0 or cpu_seconds / age > IDLE_CPU_SHARE:
+    if not (_RUNTIMES.fullmatch(name) or _SHELLS.fullmatch(name)) or age <= 0 or cpu_seconds / age > IDLE_CPU_SHARE:
         return ""
     args = cmd.split()
     if name.lower().startswith("python") and len(args) == 2 and args[1] == "-" and age > STDIN_PYTHON_AGE:
         return f"'python -' has been waiting for input for {int(age // 3600)} h. It is probably stuck."
     if age > LEFTOVER_AGE:
-        return f"Started {int(age // 86400)} days ago and almost idle ever since."
+        return f"Started {int(age // 86400)} days ago and has been almost idle since."
     return ""
 
 
@@ -163,12 +164,32 @@ def pick_leftovers(candidates, parents, names):
     busy_parents = {parents.get(pid) for pid in candidates}
     out = set()
     for pid, (name, cmd) in candidates.items():
-        helper = name.lower() in _SHELLS or "\\.vscode\\extensions\\" in cmd.lower()
-        if helper and parents.get(pid) in names:
+        helper = _SHELLS.fullmatch(name) or "/.vscode/extensions/" in cmd.lower().replace("\\", "/")
+        if helper and parents.get(pid) in names and parents.get(pid) != 1:      # 1 adopts what a closed program leaves on a Mac
             continue
         if pid not in busy_parents:
             out.add(pid)
     return out
+
+
+def hidden_machines(names):
+    """Process names that stand for a whole virtual machine: (the one that holds WSL or Docker, all others)."""
+    if MAC:
+        return {n for n in names if n in native.VMS or n.startswith("qemu-system")}, set()
+    every = {n for n in names if n.startswith("vmmem")}
+    # New versions of WSL carry their own name. Then a plain vmmem belongs to Hyper-V, the Windows Sandbox or an emulator.
+    mine = {"vmmemwsl"} if "vmmemwsl" in every else {"vmmem"} & every
+    return mine, every - mine
+
+
+def share_out(snap, apps, system, compressed):
+    """The size of a program on a Mac includes what macOS has compressed or moved to the disk, so all of them together can be
+    larger than the memory. These are the parts that really are in memory. snap.asked keeps the sum of the programs."""
+    snap.mem_used = min(snap.mem_total, apps + system + compressed)
+    snap.mem_free = snap.mem_total - snap.mem_used
+    snap.compressed = compressed
+    snap.vmmem = min(snap.vmmem, apps)
+    snap.apps_mem = apps - snap.vmmem
 
 
 class Sampler:
@@ -209,7 +230,7 @@ class Sampler:
                     pass
             except (psutil.Error, OSError):
                 pass
-            hit = self._static[key] = (user, cmd, path)
+            hit = self._static[key] = (user, cmd, path or native.path_of(pid))
         return hit
 
     def _description(self, path):
@@ -227,7 +248,7 @@ class Sampler:
         disk = (disk.read_bytes, disk.write_bytes) if disk else (0, 0)
         rx = tx = 0
         for nic, c in psutil.net_io_counters(pernic=True).items():
-            if not nic.lower().startswith(_VIRTUAL_NICS):
+            if not nic.lower().startswith(native.VIRTUAL_NICS):
                 rx, tx = rx + c.bytes_recv, tx + c.bytes_sent
         net = (rx, tx)
         pd, pn = self._disk or disk, self._net or net
@@ -247,15 +268,12 @@ class Sampler:
         return min(100.0, max(0.0, max(shares))) if shares else None
 
     def _ports(self, now, parents, names):
-        if now - self._conflicts_at > 6:
+        if now - self._conflicts_at > native.PORTS_EVERY:
             self._conflicts_at = now
             try:
-                listeners = [(c.family, c.laddr.ip, c.laddr.port, c.pid)
-                             for c in psutil.net_connections("inet")
-                             if c.type == socket.SOCK_STREAM and c.status == psutil.CONN_LISTEN and c.pid
-                             and names.get(c.pid, "").lower() not in _RELAYS]
+                listeners = [x for x in native.listeners() if names.get(x[3], "").lower() not in _RELAYS]
                 self._conflicts = port_conflicts(listeners, parents)
-            except (psutil.Error, OSError):
+            except (psutil.Error, OSError, subprocess.SubprocessError):
                 self._conflicts = {}
         return self._conflicts
 
@@ -273,6 +291,8 @@ class Sampler:
         vm = psutil.virtual_memory()
         snap.mem_total, snap.mem_free = vm.total, vm.available
         snap.mem_used = vm.total - vm.available
+        snap.mem_level = native.pressure() if MAC else None     # None: judge by the percentage
+        real = native.memory() if MAC else None
         self._rates(dt, snap)
 
         parents = {r[0]: r[1] for r in raw}
@@ -292,7 +312,8 @@ class Sampler:
                 loads[(r[0], r[3])] = (cores, r[3] if always else 0)
         self.busy.feed(now, loads)
         groups = defaultdict(list)
-        snap.apps_mem = snap.vmmem = snap.compressed = snap.threads = 0
+        snap.apps_mem = snap.vmmem = snap.vms_mem = snap.compressed = snap.threads = 0
+        wsl_vm, other_vms = hidden_machines({r[2].lower() for r in raw})
         for pid, ppid, name, created, cpu_s, mem, rd, wr, threads, prio, _session in raw:
             cur[pid] = (created, cpu_s, rd, wr)
             alive.add((pid, created))
@@ -321,20 +342,25 @@ class Sampler:
                 it.flags.append(("growing", f"Memory grew by {gain / MB:,.0f} MB in the last "
                                             f"{self.growth.minutes((pid, created))} minutes."))
             low = name.lower()
-            if low.startswith("vmmem"):
+            if low in wsl_vm:
                 snap.vmmem += mem
+            elif low in other_vms:
+                snap.vms_mem += mem
             elif low == "memory compression":
                 snap.compressed += mem
             else:
                 snap.apps_mem += mem
             snap.threads += threads
-            groups[low].append(it)
+            groups[native.group(name, path).lower()].append(it)
         self._prev = cur
         for pid in pick_leftovers({p: (i.name, i.cmd) for p, (i, _) in idle.items()}, parents, names):
             idle[pid][0].flags.append(("leftover", idle[pid][1]))
         for key in [k for k in self._static if k not in alive]:
             del self._static[key]
 
+        snap.asked = snap.apps_mem
+        if real:
+            share_out(snap, *real)
         snap.procs = len(raw)
         snap.groups = [self._group(low, procs) for low, procs in groups.items()]
         snap.took_ms = (time.perf_counter() - t0) * 1000

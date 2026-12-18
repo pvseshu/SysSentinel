@@ -1,9 +1,11 @@
-"""Speaks with the voice built into Windows. Offline, and nothing stays in memory between two announcements."""
+"""Speaks with the voice built into Windows or macOS. Offline, and nothing stays in memory between two announcements."""
 from __future__ import annotations
 
 import os
 
 from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, Signal
+
+from monitor.host import MAC
 
 # The words travel in an environment variable, so no program name can ever be read as a command.
 # SAY_FILE writes a sound file instead of playing it. The tests use that.
@@ -37,11 +39,17 @@ class Speaker(QObject):
         env = QProcessEnvironment.systemEnvironment()
         env.insert("SAY_TEXT", text)
         p.setProcessEnvironment(env)
-        p.readyReadStandardOutput.connect(lambda: self.talking.emit(True))
+        (p.started if MAC else p.readyReadStandardOutput).connect(lambda: self.talking.emit(True))
         p.finished.connect(self._done)
         p.errorOccurred.connect(self._error)
         self._stopped = False
-        p.start(_POWERSHELL, ["-NoProfile", "-NonInteractive", "-Command", _SCRIPT])
+        if MAC:                                         # say reads the words from its input
+            to_file = os.environ.get("SAY_FILE")
+            p.start("/usr/bin/say", ["-o", to_file] if to_file else [])
+            p.write(text.encode("utf-8"))
+            p.closeWriteChannel()
+        else:
+            p.start(_POWERSHELL, ["-NoProfile", "-NonInteractive", "-Command", _SCRIPT])
         self._limit.start()
 
     def _error(self, why):
@@ -55,7 +63,7 @@ class Speaker(QObject):
         if p:
             if code and not self._stopped:
                 said = bytes(p.readAllStandardError().data()).decode("utf-8", "replace").strip()
-                self.failed.emit(said.splitlines()[0][:200] if said else "the Windows voice did not start")
+                self.failed.emit(said.splitlines()[0][:200] if said else "the voice did not start")
             p.deleteLater()
         text, self._next = self._next, None
         if text:

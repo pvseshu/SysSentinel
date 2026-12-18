@@ -28,7 +28,7 @@ dashboard.
 | --- | --- |
 | ![Disk space screen](docs/disk-space.png) | ![Virtual machines screen](docs/virtual-machines.png) |
 
-The screenshots use sample data.
+The screenshots show the hardware of the maker's own desktop. The programs, containers, virtual machines and addresses in them are sample data.
 
 ## Download
 

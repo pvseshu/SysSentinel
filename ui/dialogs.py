@@ -179,6 +179,9 @@ class SettingsDialog(GlassDialog):
         check("close_to_tray", "Keep running in the background when I close the window")
         check("keep_history", "Keep 7 days of history on this computer")
         check("online", "Measure the ping and look up the public address")
+        check("count_me", "Count this computer in the anonymous user count")
+        self.fields["count_me"].setToolTip("Once a day SysSentinel adds one to a count of users, so its maker knows how many people use it. "
+                                           "Only Windows or Mac and the version are sent, nothing about you or this computer.")
         head("Floating panel" if MAC else "Desktop panel")
         check("desktop_panel", "Show the floating panel" if MAC else "Show on desktop")
         self.fields["desktop_panel"].setToolTip(("A small panel above your windows with processor, memory, drives and network. " if MAC else
@@ -241,6 +244,8 @@ class StartDialog(GlassDialog):
                                  f"even when its window is closed. Open it at any time from its icon {place}.", T.ui(14), T.INK, wrap=True))
         self.box.addWidget(Label("To exit, right-click the icon and choose Quit. You can change this at any time in Settings.", T.ui(13), T.INK2,
                                  wrap=True))
+        self.box.addWidget(Label("Once a day SysSentinel adds one to an anonymous count of users. Only Windows or Mac and the version are sent. "
+                                 "Turn it off in Settings if you prefer.", T.ui(13), T.INK2, wrap=True))
         yes, no = GlassButton("Start automatically", tone="primary", height=38), GlassButton("Not now", height=38)
         yes.clicked.connect(self.accept)
         no.clicked.connect(self.reject)

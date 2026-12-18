@@ -24,14 +24,10 @@ jobs:
           name: SysSentinel-windows
           path: dist/SysSentinel.exe
           if-no-files-found: error
+          retention-days: 1          # the release holds the files; old builds must not stay downloadable
 
   mac:
-    strategy:
-      matrix:
-        include:
-          - { runner: macos-15, chip: apple }
-          - { runner: macos-15-intel, chip: intel }
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-15          # an Apple chip; Intel Macs are not offered
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -41,6 +37,7 @@ jobs:
       - run: venv/bin/python -m unittest tests.test_machines
       - uses: actions/upload-artifact@v4
         with:
-          name: SysSentinel-mac-${{ matrix.chip }}
+          name: SysSentinel-mac-apple
           path: dist/*.dmg
           if-no-files-found: error
+          retention-days: 1          # the release holds the files; old builds must not stay downloadable

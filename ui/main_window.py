@@ -17,7 +17,7 @@ from PySide6.QtGui import (QAction, QBrush, QColor, QIcon, QKeySequence, QLinear
 from PySide6.QtWidgets import (QAbstractButton, QApplication, QHBoxLayout, QMainWindow, QMenu, QStackedWidget, QSystemTrayIcon,
                                QVBoxLayout, QWidget)
 
-from monitor import about, actions, errors, native, single, startup, voice, wsl
+from monitor import about, actions, count, errors, native, single, startup, voice, wsl
 from monitor.config import Settings, folder
 from monitor.docker import DockerSampler
 from monitor.history import Alerts, Archive, History
@@ -253,6 +253,10 @@ class MainWindow(QMainWindow):
             self._poll(DockerSampler, 5.0, self.on_docker)
             self.vm_sampler = VmSampler()
             self._poll(lambda: self.vm_sampler, 5.0, self.on_vms)
+            self._counter = QTimer(self)                # the anonymous daily count; it may run for days in the background
+            self._counter.timeout.connect(lambda: count.maybe(self.settings))
+            self._counter.start(3600 * 1000)
+            QTimer.singleShot(60 * 1000, lambda: count.maybe(self.settings))
         if self.settings["desktop_panel"]:
             self.set_panel(True)
 

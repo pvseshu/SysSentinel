@@ -1,4 +1,5 @@
 """Rules and parsing. No process is touched here.  Run: venv\\Scripts\\python -m unittest discover tests"""
+import os
 import sys
 import tempfile
 import time
@@ -363,6 +364,56 @@ class Live(unittest.TestCase):
         self.assertAlmostEqual(me[3], psutil.Process().create_time(), delta=1)
         self.assertEqual(me[2].lower(), psutil.Process().name().lower())
 
+
+class CountTest(unittest.TestCase):
+    """The anonymous daily count: when it is sent, and that it says nothing about the person or the computer."""
+
+    def settings(self, **over):
+        s = {"count_me": True, "asked_start": True, "counted_on": ""}
+        s.update(over)
+        return s
+
+    def test_when(self):
+        from monitor import count
+        with mock.patch.object(sys, "frozen", True, create=True):
+            self.assertTrue(count.due(self.settings(), "2027-01-02"))
+            self.assertFalse(count.due(self.settings(counted_on="2027-01-02"), "2027-01-02"))     # once a day
+            self.assertFalse(count.due(self.settings(count_me=False), "2027-01-02"))            # turned off
+            self.assertFalse(count.due(self.settings(asked_start=False), "2027-01-02"))         # before the first-start window
+            with mock.patch.object(count, "CODE", ""):
+                self.assertFalse(count.due(self.settings(), "2027-01-02"))                      # no site, nothing sent
+        self.assertFalse(count.due(self.settings(), "2027-01-02"))                              # never from source
+
+    def test_what_is_sent(self):
+        import http.server
+        import platform
+        import threading
+        import urllib.parse
+        from monitor import count
+        got = {}
+
+        class Taker(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                got["url"], got["agent"] = self.path, self.headers["User-Agent"]
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *_):
+                pass
+        server = http.server.HTTPServer(("127.0.0.1", 0), Taker)
+        threading.Thread(target=server.handle_request, daemon=True).start()
+        with mock.patch.object(count, "URL", f"http://127.0.0.1:{server.server_port}/count"):
+            self.assertTrue(count.send(timeout=5))
+        server.server_close()
+        path, _, query = got["url"].partition("?")
+        sent = urllib.parse.parse_qs(query)
+        self.assertEqual(path, "/count")
+        self.assertEqual(sorted(sent), ["p", "rnd", "t"])
+        self.assertRegex(sent["p"][0], r"^/(windows|mac)/\d+\.\d+\.\d+$")
+        everything = (got["url"] + got["agent"]).lower()
+        for private in (platform.node(), os.environ.get("USERNAME", "") or os.environ.get("USER", "")):
+            self.assertNotIn(private.lower(), everything)
+        self.assertIn(f"SysSentinel/{count.VERSION}", got["agent"])
 
 if __name__ == "__main__":
     unittest.main()

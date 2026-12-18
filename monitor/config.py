@@ -31,6 +31,8 @@ DEFAULTS = {
     "panel_small": False,           # only the main readings
     "panel_pos": "",                # "x,y" after it was moved
     "asked_start": False,           # the question about starting with the computer was shown
+    "count_me": True,               # the anonymous count of users, see count.py
+    "counted_on": "",               # the day it was last counted
 }
 
 

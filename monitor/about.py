@@ -4,13 +4,14 @@ from __future__ import annotations
 import platform
 import sys
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 AUTHOR = "Venkata Sesharao Puvvada (Seshu)"
 EMAIL = ""                              # shown on the About page if there is one
 HOME = "https://github.com/pvseshu/SysSentinel"
 ISSUES = HOME + "/issues"
-PROMISE = ("Free, with no ads and no tracking. No information about you or your programs is sent anywhere. The app only goes online to measure "
-           "the ping and look up your public address, and both can be turned off in Settings.")
+PROMISE = ("Free, with no ads. No information about you or your programs is sent anywhere. The app goes online to measure the ping, to look up "
+           "your public address, and once a day to add one to an anonymous count of users (only Windows or Mac and the version). "
+           "Each can be turned off in Settings.")
 
 
 def report(system=None, wsl=None, docker=None, vms=None, screen="", memory=0, errors=""):

@@ -66,10 +66,10 @@ The first run creates a virtual environment and installs PySide6 and psutil.
 | On | Command | Result |
 | --- | --- | --- |
 | Windows | `powershell -ExecutionPolicy Bypass -File build.ps1` | `dist\SysSentinel.exe` |
-| Mac | `bash build_mac.sh` | `dist/SysSentinel-arm64.dmg` (Apple chip) or `-x86_64.dmg` (Intel) |
+| Mac | `bash build_mac.sh` | `dist/SysSentinel-arm64.dmg` (Apple chip) |
 
-Each system can only build its own program, and a Mac only the one for its own kind of chip. The workflow in
-`.github/workflows/build.yml` builds all three on GitHub, when started by hand or for a version tag.
+Each system can only build its own program. The workflow in `.github/workflows/build.yml` builds both on GitHub, when
+started by hand or for a version tag.
 
 ### Open it the first time
 
@@ -249,6 +249,21 @@ choice is in Settings.
 - While a WSL system runs, reading it every 5 seconds also keeps it awake. A stopped one is never started by the app.
 - **Hyper-V** only answers administrators and members of *Hyper-V Administrators*. The Virtual screen says so if needed.
 
+## What goes online
+
+SysSentinel sends nothing about you, your files or your programs. It goes online for three things only, and each can be
+turned off in Settings:
+
+- **Ping** to 1.1.1.1, to measure the connection.
+- **Public address**, asked from a name server (OpenDNS, or Cloudflare if that fails) every 15 minutes.
+- **An anonymous count of users**, once a day, so the maker knows how many people use the program. It goes to
+  [GoatCounter](https://www.goatcounter.com) and holds only `/windows/1.0.1` or `/mac/1.0.1`: the system and the version.
+  No name, no ID and nothing that follows a computer from day to day. It starts only after the first-start window, which
+  mentions it, and never when the program runs from source. Turn it off with *Count this computer in the anonymous user
+  count*.
+
+The first two share one tick: *Measure the ping and look up the public address*.
+
 ## Problems and ideas
 
 Open *About* at the bottom of the side bar and press *Copy report*. Then paste it into a new
@@ -275,6 +290,7 @@ monitor/            data and actions, no user interface
   space.py          searches a drive, in a process of its own
   actions.py        stop, restart, priority, protected list, action log
   history.py        samples, SQLite, alerts
+  count.py          the anonymous daily count of users
   single.py         one copy at a time
   about.py          version and problem report
   errors.py         error log
